@@ -44,8 +44,9 @@ someone else tells the architect.
 | `lua/lcloud/backend/s3.lua` | AWS S3 and S3-compatible services | devel-aws |
 | `lua/lcloud/backend/azure.lua` | Azure Blob Storage | devel-azure |
 | `lua/lcloud/backend/gcs.lua` | thin layer over `s3.lua` | devel-gcs |
-| `spec/core_*_spec.lua`, `spec/contract.lua`, `spec/lcloud_spec.lua`, `spec/path_spec.lua`, `spec/support/*` | core tests, shared contract test | architect |
+| `spec/core_*_spec.lua`, `spec/contract.lua`, `spec/lcloud_spec.lua`, `spec/path_spec.lua`, `spec/support/*` (except fakes) | core tests, shared contract test | architect |
 | `spec/backend_<provider>_spec.lua` | offline tests of a backend | test-\<provider\> |
+| `spec/support/fake<Provider>.lua` | fake of a provider behind `core.http`, for offline tests | test-\<provider\> |
 | `tests/live/<provider>.lua` | live tests against real accounts | test-\<provider\> |
 | `config.ld`, LDoc pages in `doc/` | LDoc | doc thread at the end |
 
@@ -334,7 +335,7 @@ require("spec.contract")({
 
 ```
 busted
-luacheck lua spec
+luacheck lua spec tests
 ```
 
 `spec/core_http_spec.lua` starts a small local HTTP server
