@@ -446,8 +446,12 @@ scenario("presign", function()
    if short then
       info("waiting 3 s for the URL to expire")
       util.sleep(3)
-      local status = http.request({ url = short })
-      check("an expired URL is refused", status == 403, tostring(status))
+      -- GCS refuses an expired URL with 400 ExpiredToken, AWS with 403
+      local status, _, body = http.request({ url = short })
+      local code = xml.errorOf(body)
+      check("an expired URL is refused (400 ExpiredToken)",
+            status == 400 and code == "ExpiredToken",
+            tostring(status) .. " " .. tostring(code))
    end
 end)
 
@@ -664,7 +668,7 @@ for _, name in ipairs(args.scenario) do
    wanted[name], selected = true, true
 end
 
-print("lcloud " .. tostring(lcloud._VERSION) .. ", GCS live test")
+print(tostring(lcloud._VERSION) .. ", GCS live test")
 local ready = true
 if not (var("GCS_HMAC_ACCESS_ID") and var("GCS_HMAC_SECRET")) then
    check("GCS_HMAC_ACCESS_ID and GCS_HMAC_SECRET are set", false)

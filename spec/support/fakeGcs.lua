@@ -20,6 +20,8 @@
 -- * a listing names each object's `Generation` and `MetaGeneration`
 --   and uses the namespace `http://doc.s3.amazonaws.com/2006-03-01`
 -- * an object without a type is `application/octet-stream`
+-- * an expired presigned URL is `400 ExpiredToken` (S3: `403`); set
+--   `fake.skew` to move the clock of the fake
 --
 --     local fake = fakeGcs.new{keyId = ..., secret = ...,
 --                              buckets = {"bucket"}}
@@ -32,6 +34,7 @@
 
 local fakeS3 = require "spec.support.fakeS3"
 local crypto = require "lcloud.core.crypto"
+local util = require "lcloud.core.util"
 local xml = require "lcloud.core.xml"
 
 local M = {}
@@ -60,6 +63,8 @@ function M.new(cfg)
                           minPart = cfg.minPart })
    f.endpointHost = M.HOST
    f.generation = 1733400000000000
+   -- seconds added to the clock of the fake, to test expiry
+   f.skew = 0
 
    -- an error document of GCS: no request id in body or headers
    function f.error(self, status, code, msg, method)
@@ -109,6 +114,22 @@ function M.new(cfg)
                      .. "</Generation><MetaGeneration>1</MetaGeneration>")
       end
       return status, out, body
+   end
+
+   -- an expired presigned URL is 400 ExpiredToken at GCS (AWS: 403)
+   local checkPresigned = f.checkPresigned
+   function f.checkPresigned(self, req, host, path, query)
+      local bad = checkPresigned(self, req, host, path, query)
+      if bad then return bad end
+      local d = query["X-Amz-Date"]
+      local t = util.timegm(tonumber(d:sub(1, 4)), tonumber(d:sub(5, 6)),
+                            tonumber(d:sub(7, 8)), tonumber(d:sub(10, 11)),
+                            tonumber(d:sub(12, 13)),
+                            tonumber(d:sub(14, 15)))
+      local expires = tonumber(query["X-Amz-Expires"])
+      if os.time() + self.skew > t + expires then
+         return { 400, "ExpiredToken", "Invalid argument." }
+      end
    end
 
    -- DELETE of a missing object is 404 at GCS

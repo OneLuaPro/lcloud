@@ -564,6 +564,18 @@ describe("gcs specifics", function()
          assert.are.equal("uploaded", b:get(BUCKET, "up.txt"))
       end)
 
+      it("gives a URL that GCS refuses with 400 once expired",
+         function()
+            assert(b:put(BUCKET, "e.txt", "e", {}))
+            local url = assert(b:presign(BUCKET, "e.txt", { expires = 60 }))
+            assert.are.equal(200, (fake:handle({ url = url })))
+            fake.skew = 61
+            local status, _, body = fake:handle({ url = url })
+            assert.are.equal(400, status)
+            assert.is_truthy(body:find("<Code>ExpiredToken</Code>", 1,
+                                       true))
+      end)
+
       it("allows at most 7 days", function()
          assert(b:presign(BUCKET, "k", { expires = 7 * 24 * 3600 }))
          assert.has_error(function()
