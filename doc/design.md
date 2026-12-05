@@ -49,7 +49,7 @@ someone else tells the architect.
 | `spec/backend_<provider>_spec.lua` | offline tests of a backend | test-\<provider\> |
 | `spec/support/fake<Provider>.lua` | fake of a provider behind `core.http`, for offline tests | test-\<provider\> |
 | `tests/live/<provider>.lua` | live tests against real accounts | test-\<provider\> |
-| `config.ld`, `README.md`, this document | LDoc configuration and user documentation | doc thread at the end |
+| `config.ld`, `README.md`, `doc/manual.md`, this document | LDoc configuration and user documentation | doc thread at the end |
 
 Code is commented in US English, documented with LDoc and passes
 luacheck without warnings (`.luacheckrc`, 80 columns). `ldoc .` in the
