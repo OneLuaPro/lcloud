@@ -81,6 +81,8 @@ local kindOfCode = {
    AccountIsDisabled = "AccessDenied",
    ConditionNotMet = "Conflict",
    BlobAlreadyExists = "Conflict",
+   DirectoryIsNotEmpty = "Conflict",
+   PathAlreadyExists = "Conflict",
    TargetConditionNotMet = "Conflict",
    SourceConditionNotMet = "Conflict",
    SnapshotsPresent = "Conflict",
@@ -541,7 +543,38 @@ function Backend:put(container, key, src, o)
    return { etag = unquote(h["etag"]) }
 end
 
+-- Whether the account has a hierarchical namespace (Data Lake Storage
+-- Gen2). Asked once per container; when the question fails, the
+-- answer is no.
+function Backend:hierarchical(container)
+   self.hns = self.hns or {}
+   if self.hns[container] == nil then
+      local status, h = self:call({
+            method = "GET", container = container,
+            query = { restype = "account", comp = "properties" } })
+      self.hns[container] = status ~= nil
+         and (h["x-ms-is-hns-enabled"] or ""):lower() == "true"
+   end
+   return self.hns[container]
+end
+
+-- With a hierarchical namespace, Azure keeps the parent directories of
+-- a blob as entries of their own. Remove the ones left empty, deepest
+-- first; a directory that is not empty stops the walk.
+function Backend:pruneParents(container, key)
+   local dir = key:match("^(.*)/[^/]*$")
+   while dir and dir ~= "" do
+      local status, _, info = self:call({
+            method = "DELETE", container = container, key = dir })
+      if not status and info.kind ~= "NotFound" then break end
+      dir = dir:match("^(.*)/[^/]*$")
+   end
+end
+
 --- Delete a blob with its snapshots.
+-- With a hierarchical namespace, the parent directories that the
+-- deletion leaves empty are removed too, so that no empty directories
+-- show up as objects.
 -- @string container
 -- @string key the blob name
 -- @treturn bool `true`, also when the blob was missing
@@ -550,14 +583,19 @@ function Backend:delete(container, key)
    local status, msg, info = self:call({
          method = "DELETE", container = container, key = key,
          headers = { ["x-ms-delete-snapshots"] = "include" } })
-   if status or (info and info.kind == "NotFound"
-                 and info.code ~= "ContainerNotFound") then
-      return true
+   if not status and not (info.kind == "NotFound"
+                          and info.code ~= "ContainerNotFound") then
+      return nil, msg, info
    end
-   return nil, msg, info
+   if key:find("/", 1, true) and self:hierarchical(container) then
+      self:pruneParents(container, key)
+   end
+   return true
 end
 
 --- List blobs.
+-- Directory entries of a hierarchical namespace (metadata
+-- `hdi_isfolder`) are left out; only objects are items.
 -- @string container
 -- @string[opt] prefix
 -- @tab[opt] o `delimiter`, `maxKeys`, `token`
@@ -565,7 +603,8 @@ end
 function Backend:list(container, prefix, o)
    checkName(container)
    o = o or {}
-   local query = { restype = "container", comp = "list" }
+   local query = { restype = "container", comp = "list",
+                   include = "metadata" }
    if prefix and prefix ~= "" then query.prefix = prefix end
    if o.delimiter then query.delimiter = o.delimiter end
    if o.maxKeys then query.maxresults = tostring(o.maxKeys) end
@@ -585,13 +624,17 @@ function Backend:list(container, prefix, o)
    local out = { items = {}, prefixes = {} }
    local blobs = xml.find(res, "Blobs")
    for _, n in ipairs(xml.all(blobs, "Blob")) do
-      out.items[#out.items + 1] = {
-         key = xml.text(n, "Name"),
-         size = tonumber(xml.text(n, "Properties/Content-Length")) or 0,
-         modification = util.parseHttpDate(
-            xml.text(n, "Properties/Last-Modified")),
-         etag = unquote(xml.text(n, "Properties/Etag")),
-      }
+      local folder = xml.text(n, "Metadata/hdi_isfolder")
+      if not (folder and folder:lower() == "true") then
+         out.items[#out.items + 1] = {
+            key = xml.text(n, "Name"),
+            size = tonumber(xml.text(n, "Properties/Content-Length"))
+               or 0,
+            modification = util.parseHttpDate(
+               xml.text(n, "Properties/Last-Modified")),
+            etag = unquote(xml.text(n, "Properties/Etag")),
+         }
+      end
    end
    for _, n in ipairs(xml.all(blobs, "BlobPrefix")) do
       out.prefixes[#out.prefixes + 1] = xml.text(n, "Name")
