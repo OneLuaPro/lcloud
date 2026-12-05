@@ -1,0 +1,319 @@
+# lcloud design: provider interface
+
+This is the contract between the parts of lcloud. All threads of work
+(core, backends, tests, documentation) follow it. A change to it comes
+as a pull request like any other change.
+
+## Purpose and layers
+
+lcloud is pure Lua on Lua-cURLv3, lua-openssl and luv (decided
+2026-12-05, backed by probes against AWS S3 and Azure on Windows 10 and
+Windows 7). It has three layers: the public API, a shared core and one
+backend per provider. Backends never talk to curl or OpenSSL directly,
+only through the core.
+
+- **API** (`lcloud`, `fs:*`, `CloudPath`): what user scripts see. It
+  picks the backend by URI scheme (`s3://`, `az://`, `gs://`) and
+  implements the strategies: single or multipart upload, recursive `ls`
+  and `rm`, `glob`, copies across providers.
+- **Core** (`lcloud.core.*`): HTTP, streaming, retries, progress and
+  abort, XML, crypto, the error table. The same for all providers.
+- **Backends** (`lcloud.backend.s3`, `.azure`, `.gcs`): signing, URLs
+  and response formats of one provider. They provide exactly the
+  functions of "Backend interface", nothing more.
+
+Dependencies: only modules of OneLuaPro (Lua-cURLv3, lua-openssl, luv,
+optionally lua-cjson). No C parts unless a measurement shows a
+bottleneck.
+
+## Files and ownership
+
+Each file has exactly one owner. Whoever needs to change a file of
+someone else tells the architect.
+
+| File | Content | Owner |
+|---|---|---|
+| `lua/lcloud/init.lua` | `lcloud.new`, `fs:*`, choice of backend, strategies | architect |
+| `lua/lcloud/path.lua` | `CloudPath` | architect |
+| `lua/lcloud/core/http.lua` | requests over Lua-cURLv3, retries, proxy, CA | architect |
+| `lua/lcloud/core/stream.lua` | sources, sinks, progress | architect |
+| `lua/lcloud/core/xml.lua` | small XML reader and writer | architect |
+| `lua/lcloud/core/crypto.lua` | SHA-256, HMAC, MD5, Base64, hex | architect |
+| `lua/lcloud/core/util.lua` | URI encoding, query strings, time formats | architect |
+| `lua/lcloud/core/errors.lua` | error table, `kind` values, masking | architect |
+| `lua/lcloud/backend/s3.lua` | AWS S3 and S3-compatible services | devel-aws |
+| `lua/lcloud/backend/azure.lua` | Azure Blob Storage | devel-azure |
+| `lua/lcloud/backend/gcs.lua` | thin layer over `s3.lua` | devel-gcs |
+| `spec/core_*_spec.lua`, `spec/contract.lua`, `spec/lcloud_spec.lua`, `spec/path_spec.lua`, `spec/support/*` | core tests, shared contract test | architect |
+| `spec/backend_<provider>_spec.lua` | offline tests of a backend | test-\<provider\> |
+| `tests/live/<provider>.lua` | live tests against real accounts | test-\<provider\> |
+| `config.ld`, LDoc pages in `doc/` | LDoc | doc thread at the end |
+
+Code is commented in US English, documented with LDoc and passes
+luacheck without warnings (`.luacheckrc`, 80 columns).
+
+## Shared core
+
+The core does everything that does not depend on the provider. It is
+internal (`lcloud.core.*`) and not part of the public API.
+
+### HTTP
+
+`local c = http.new{provider = "s3", proxy = ..., timeout = ...,
+retries = ...}` makes a client; a backend makes one in `new` from its
+`opts`. `c:request(req)` returns `status, headers, body`, or
+`nil, errmsg, info` when no response came. Fields of `req`:
+
+- `method`, `url`, `headers` (table, names as sent; `false` skips one)
+- `body` (string) or `source` (see below); a `PUT` or `POST` without
+  either sends `Content-Length: 0`
+- `sink` (function for the body of a **2xx** response; without a sink,
+  the body comes back as a string; an error document never reaches the
+  sink, it comes back as `body`)
+- `progress` (function `done, total`; `false` aborts)
+- `idempotent` (set by backends; only then does the core repeat)
+
+The core suppresses curl's own headers (`Content-Type`, `Expect`,
+`Accept`), sets the CA bundle (`CURL_CA_INFO`, `CURL_CA_BUNDLE`), proxy,
+time limits and buffer sizes, reuses connections and returns response
+headers with lower-case names. Any HTTP status is returned as is; the
+backend maps it to a failure.
+
+**Retries.** A request is repeated when `idempotent` is set, the
+failure is retryable (a `Throttled`, `Server`, `Timeout` or `Transport`
+failure, or status 408, 429, 500, 502, 503, 504), no bytes went to the
+`sink` yet and the source, if any, can `rewind()`. There are up to
+`retries` repeats (default 3). The wait doubles from 0.5 s with some
+randomness, up to 30 s; `Retry-After` wins. A timeout means no progress
+for `timeout` seconds (default 60), not a limit on the whole transfer.
+
+### Sources and sinks
+
+A source is a table `{size, read(n), rewind()}`; `read` returns a
+string, `nil` at the end, or `nil, errmsg` on a local failure.
+`stream.fileSource(path, offset, size, alg)` and
+`stream.stringSource(s, alg)` come with the core; with `alg` (e.g.
+`"sha256"`, `"md5"`) they keep a digest, available from `digest()`
+after the last byte. A sink is a function `sink(chunk)` that returns
+nothing to go on, or `nil, errmsg[, info]` to stop. `stream.collector`
+and `stream.fileSink` come with the core.
+
+### Progress and abort
+
+`stream.progress(fn, total)` adds up the bytes of all parts of a
+transfer sequence and calls the user's function at most every 100 ms,
+plus once for the last byte. `false` from the user's function aborts;
+the result is `nil, "aborted", {kind = "Aborted"}`. The API also
+removes an unfinished multipart upload.
+
+### XML, crypto and formats
+
+`xml.parse(s)` returns nodes `{name, kids, text}`, with `xml.find`,
+`xml.text`, `xml.all`, `xml.errorOf` (code and message of an error
+document), `xml.escape`, `xml.node` and `xml.write`. No DTD, no CDATA,
+attributes are skipped.
+
+`crypto.sha256`, `sha256Hex`, `hmac`, `md5`, `base64`, `unbase64`,
+`hex`, `newDigest`, `random`; `util.uriEncode(s, keepSlash)`,
+`util.queryString(t)`, `util.amzDate()`, `util.httpDate()`,
+`util.isoDate()`, `util.parseHttpDate`, `util.parseIsoDate`,
+`util.timegm`, `util.var`. SHA-256 with LibreSSL is slow (about
+200 MB/s), so S3 signs large uploads with `UNSIGNED-PAYLOAD`.
+
+## Backend interface
+
+A backend is a module with `new(cfg, opts)`, which returns an object
+with the methods below (called with `:`). `opts` holds `proxy`,
+`timeout` and `retries` for `http.new`. Each method returns the given
+value on success and `nil, errmsg, info` on a failure of the service.
+Wrong arguments raise `error()`. For Azure, `bucket` is the container;
+`key` is the object name without a leading slash.
+
+| Method | Arguments | Returns |
+|---|---|---|
+| `new(cfg, opts)` | `cfg` from `fs:auth`, `opts` with `proxy`, `timeout`, `retries` | backend object |
+| `head(bucket, key)` | | `{size, modification, etag, contentType, metadata}` |
+| `get(bucket, key, o)` | `o.sink`, `o.range = {first, last}` (`last` optional: to the end), `o.progress` | without `sink` the content as a string, else `true` |
+| `put(bucket, key, src, o)` | `src` string or source; `o.contentType`, `o.metadata`, `o.progress` | `{etag}` |
+| `delete(bucket, key)` | | `true`, also when the object was missing |
+| `list(bucket, prefix, o)` | `o.delimiter`, `o.maxKeys`, `o.token` | `{items, prefixes, next}`; `items[i] = {key, size, modification, etag}`; `prefixes[i]` is a string ending in the delimiter; `next` is the token of the next page or `nil` |
+| `copy(sb, sk, db, dk)` | source and target at the same provider | `true` (on the server) |
+| `mpCreate(bucket, key, o)` | like `put` | upload handle |
+| `mpPart(h, n, src, progress)` | part `n` from 1, a source of fixed size, a progress function or `nil` | `true` |
+| `mpComplete(h)` | | `{etag}` |
+| `mpAbort(h)` | | `true`, only once nothing is left open |
+| `presign(bucket, key, o)` | `o.expires` (seconds), `o.method` (`GET` or `PUT`) | URL |
+
+Plus the table `limits` with `minPart`, `maxPart`, `maxParts`,
+`maxSinglePut` (bytes). The API chooses between `put` and the `mp*`
+methods from it; a backend never decides that itself.
+
+Rules for all backends:
+
+- `modification` is a number as from `os.time()` (UTC), matching
+  `lfs.attributes`; `util.parseIsoDate` and `util.parseHttpDate` give it.
+- `etag` without quotes.
+- `metadata` is a table `{name = value}` with lower-case names without
+  the provider's prefix.
+- Every request goes through `core.http`; `idempotent` is set for
+  `GET`, `HEAD`, `DELETE` and for `PUT` with a source that can rewind.
+- When a provider cannot do something (e.g. `presign` with an Azure AD
+  token), the method returns `nil, errmsg, {kind = "NotSupported"}`.
+- Secrets never show up in messages: a backend adds its keys, tokens
+  and secrets to an `errors.newMasker()` and masks every `errmsg`.
+
+`spec/support/memory.lua` is an in-memory backend that follows this
+interface; it is the reference for the shape of the results.
+
+## Error model
+
+Misuse of the API raises `error()`; a failure of the service, the
+network or a local file comes back as `nil, errmsg, info`. `info` is a
+table:
+
+- `provider`: `"s3"`, `"azure"`, `"gcs"`, or `"local"` for local files
+- `kind`: a provider-neutral category (table below); scripts test this
+- `code`: the provider's code, unchanged (`NoSuchKey`, `BlobNotFound`,
+  ...)
+- `status`: the HTTP status, if there was a response
+- `retryable`: whether a new attempt makes sense
+- `requestId`: the provider's request id, for support
+
+| `kind` | When | `retryable` | S3 example | Azure example |
+|---|---|---|---|---|
+| `NotFound` | object or bucket missing | no | `NoSuchKey` | `BlobNotFound` |
+| `AccessDenied` | rights missing | no | `AccessDenied` | `AuthorizationPermissionMismatch` |
+| `Auth` | key or signature wrong, token expired | no | `SignatureDoesNotMatch` | `AuthenticationFailed` |
+| `Conflict` | condition or state does not fit | no | `PreconditionFailed` | `ConditionNotMet` |
+| `Invalid` | request rejected by the service | no | `InvalidArgument` | `InvalidHeaderValue` |
+| `Throttled` | too many requests | yes | `SlowDown` | `ServerBusy` |
+| `Server` | failure at the provider (5xx) | yes | `InternalError` | `InternalError` |
+| `Timeout` | time limit hit | yes | | |
+| `Transport` | connection, DNS, TLS, proxy | yes | | |
+| `Aborted` | aborted by `progress` | no | | |
+| `NotSupported` | the provider cannot do this | no | | |
+
+The mapping of `code` and `status` to `kind` lives in the backend
+(`errors.kindOfStatus` is a fallback); the core provides it for
+`Timeout`, `Transport` and `Aborted` from the curl errors. Local
+failures use `provider = "local"` with `NotFound`, `AccessDenied` or
+`Invalid` (codes `ReadError`, `WriteError`, `TooLarge`).
+
+## Configuration and sign-in
+
+`fs:auth(provider, cfg)` passes `cfg` unchanged to `backend.new`. The
+fields are lowerCamelCase. Without `cfg`, the backend reads the same
+environment variables as the luasql checks.
+
+| Provider | Fields of `cfg` | Without `cfg`, from the environment |
+|---|---|---|
+| `s3` | `keyId`, `secret`, `sessionToken`, `region`, `endpoint`, `urlStyle` (`"vhost"` or `"path"`) | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL` |
+| `azure` with key | `connectionString`, or `accountName` + `accountKey` | `AZURE_STORAGE_CONNECTION_STRING` |
+| `azure` with SAS | `accountName` + `sasToken` | |
+| `azure` with service principal | `tenantId`, `clientId`, `clientSecret`, `accountName` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_ACCOUNT` |
+| `gcs` | `keyId`, `secret` (HMAC key) | to be decided with devel-gcs |
+
+The service principal is part of version 1 (decided 2026-12-05). The
+probes showed that the Azure AD token takes a single request in Lua.
+The backend renews it shortly before it expires. With a token,
+`presign` returns `NotSupported` until a user delegation SAS is added.
+
+## Public API
+
+```lua
+local lcloud = require "lcloud"
+local fs = lcloud.new({ proxy = nil, timeout = 60, retries = 3,
+                        chunkSize = 8 * 1024 * 1024 })
+fs:auth("s3", cfg)                 -- or fs:auth("s3") for the environment
+
+fs:exists(uri)                     --> boolean
+fs:stat(uri)                       --> {size, modification, mode, etag,
+                                   --    contentType, metadata}
+fs:ls(uri, {recursive = false})    --> list of {uri, key, name, size,
+                                   --    modification, etag, mode}
+fs:glob(pattern)                   --> iterator over URIs (and entries)
+fs:upload(localPath, uri, opts)    --> true; opts: contentType, metadata,
+                                   --    progress, chunkSize
+fs:download(uri, localPath, opts)  --> true; opts: progress
+fs:read(uri, opts)                 --> string; opts: offset, length,
+                                   --    maxBytes (100 MiB), progress
+fs:write(uri, data, opts)          --> true; opts as for upload
+fs:copy(src, dst, opts)            --> true; on the server within one
+                                   --    provider, else through a temp file
+fs:rm(uri, {recursive = false})    --> true
+fs:presign(uri, {expires = 3600, method = "GET"}) --> URL
+fs:path(uri)                       --> CloudPath
+
+local file = fs:path("s3://bucket/export/") / "data" / "a.zip"
+file:name() file:stem() file:suffix() file:parent() file:uri()
+file:exists() file:stat() file:ls() file:glob("*.csv") file:read()
+file:write(data) file:uploadFrom(p) file:downloadTo(p) file:copyTo(o)
+file:rm() file:presign()
+```
+
+Several accounts of one provider use several `fs` objects. `fs:open()`
+is postponed until there is a concrete use.
+
+## Process and conformance
+
+The threads work against this document; every change comes as a pull
+request that Kritzel reviews.
+
+- **Architect:** core, `init.lua`, `path.lua` and the contract test
+  `spec/contract.lua` as the first pull request. The contract test runs
+  the scenarios of the probes against a backend (basic functions,
+  listing with pages, errors, presign, multipart upload, abort) and
+  checks the results against the tables above.
+- **devel-aws and devel-azure** (in parallel): one backend each,
+  starting from `s3.lua` and `azure.lua` of the probes.
+- **test-aws and test-azure** (in parallel): offline tests with busted
+  against a mocked `core.http`, plus live tests through the
+  environment variables, sparingly (small objects, large files only on
+  request).
+- **devel-gcs and test-gcs:** only once `s3.lua` is stable and a GCS
+  account with an HMAC key exists.
+- **doc thread** at the end: checks that LDoc and code agree.
+
+A backend conforms when it passes `spec/contract.lua` against its live
+account or its emulator (moto for S3, Azurite for Azure), passes
+luacheck without warnings and uses only `core.*` instead of curl or
+OpenSSL directly. The architect checks this on every pull request of
+the devel threads.
+
+A backend spec runs the contract like this:
+
+```lua
+require("spec.contract")({
+   name = "s3 against moto",
+   provider = "s3",
+   bucket = "lcloud-test",
+   new = function()
+      return require("lcloud.backend.s3").new({ endpoint = ..., ... }, {})
+   end,
+})
+```
+
+## Decisions on the former open questions (2026-12-05)
+
+- Field names are lowerCamelCase (`keyId`, `accountName`).
+- `delete` of a missing object returns `true`, as S3 does; `rm` can be
+  repeated.
+- `fs:auth("s3")` without a table reads the environment variables
+  listed above.
+- Parallel parts come after version 1, through curl's multi interface
+  in the core, without Lanes.
+- This document lives in the repository as `doc/design.md`.
+- Proxy: not tested yet; test-aws tests it once a proxy is at hand.
+- GCS: the environment variable names for the HMAC key and an account
+  are still missing.
+
+## Running the tests
+
+```
+busted
+luacheck lua spec
+```
+
+`spec/core_http_spec.lua` starts a small local HTTP server
+(`spec/support/server.lua`) with the same Lua interpreter; it needs
+luv.

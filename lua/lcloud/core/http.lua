@@ -1,0 +1,309 @@
+--- HTTP for lcloud over Lua-cURLv3, with retries.
+--
+-- Every request of every backend goes through a client of this module.
+-- A client keeps one curl handle, so connections are reused.
+--
+-- The client suppresses the headers curl adds on its own
+-- (`Content-Type`, `Expect`, `Accept`), which would break signatures;
+-- it sets the CA bundle (`CURL_CA_INFO` or `CURL_CA_BUNDLE`), the proxy,
+-- time limits and buffer sizes, and returns response headers with
+-- lower-case names.
+--
+-- Internal module.
+-- @module lcloud.core.http
+
+local cURL = require "cURL.safe"
+local errors = require "lcloud.core.errors"
+local util = require "lcloud.core.util"
+
+local M = {}
+
+--- Defaults of a client.
+-- @table defaults
+-- @field timeout seconds without progress before a transfer fails, and
+-- the limit for connecting
+-- @field retries how many times a failed request is repeated
+-- @field bufferSize receive buffer in bytes
+-- @field uploadBufferSize send buffer in bytes
+-- @field maxDelay the longest wait between two attempts, in seconds
+M.defaults = {
+   timeout = 60,
+   retries = 3,
+   bufferSize = 512 * 1024,
+   uploadBufferSize = 2 * 1024 * 1024,
+   maxDelay = 30,
+}
+
+local Client = {}
+Client.__index = Client
+
+--- Make a client.
+-- @tab[opt] opts
+-- @string[opt] opts.provider the provider for `info.provider`
+-- @string[opt] opts.proxy proxy URL; without it, curl reads
+-- `http_proxy`, `https_proxy` and `no_proxy`
+-- @int[opt] opts.timeout see `defaults`
+-- @int[opt] opts.retries see `defaults`
+-- @string[opt] opts.caInfo CA bundle file; default from the environment
+-- @func[opt] opts.sleep replaces `util.sleep` (for tests)
+-- @treturn tab client
+function M.new(opts)
+   opts = opts or {}
+   local c = setmetatable({}, Client)
+   c.provider = opts.provider or "lcloud"
+   c.proxy = opts.proxy
+   c.timeout = opts.timeout or M.defaults.timeout
+   c.retries = opts.retries or M.defaults.retries
+   c.bufferSize = opts.bufferSize or M.defaults.bufferSize
+   c.uploadBufferSize = opts.uploadBufferSize
+      or M.defaults.uploadBufferSize
+   c.maxDelay = opts.maxDelay or M.defaults.maxDelay
+   c.caInfo = opts.caInfo or util.var("CURL_CA_INFO")
+      or util.var("CURL_CA_BUNDLE")
+   c.sleep = opts.sleep or util.sleep
+   return c
+end
+
+local function checkRequest(req)
+   if type(req) ~= "table" then
+      error("request must be a table", 3)
+   end
+   if type(req.url) ~= "string" then
+      error("request needs a url", 3)
+   end
+   if req.body ~= nil and req.source ~= nil then
+      error("request has both body and source", 3)
+   end
+   if req.body ~= nil and type(req.body) ~= "string" then
+      error("request body must be a string", 3)
+   end
+   if req.source ~= nil and (type(req.source) ~= "table"
+                             or type(req.source.read) ~= "function"
+                             or type(req.source.size) ~= "number") then
+      error("request source needs read() and size", 3)
+   end
+end
+
+-- the curl handle, reset for a new request
+function Client:handle()
+   if self.easy then
+      self.easy:reset()
+   else
+      self.easy = cURL.easy()
+   end
+   return self.easy
+end
+
+--- One attempt, without retries.
+-- @tab req as for `request`
+-- @return status, headers, body; or nil, msg, info
+-- @treturn bool whether bytes reached the user's sink
+-- @local
+function Client:once(req)
+   local e = self:handle()
+   local method = req.method or "GET"
+   local hlist, has = {}, {}
+   for k, v in pairs(req.headers or {}) do
+      if v ~= nil and v ~= false then
+         hlist[#hlist + 1] = k .. ": " .. tostring(v)
+         has[k:lower()] = true
+      end
+   end
+   for _, h in ipairs({ "content-type", "expect", "accept" }) do
+      if not has[h] then hlist[#hlist + 1] = h .. ":" end
+   end
+
+   e:setopt_url(req.url)
+   e:setopt_httpheader(hlist)
+   e:setopt_followlocation(false)
+   e:setopt_connecttimeout(self.timeout)
+   e:setopt_low_speed_limit(1)
+   e:setopt_low_speed_time(self.timeout)
+   e:setopt_buffersize(self.bufferSize)
+   if self.caInfo then e:setopt_cainfo(self.caInfo) end
+   if self.proxy then e:setopt_proxy(self.proxy) end
+
+   local source = req.source
+   local body = req.body
+   if body == nil and source == nil
+      and (method == "PUT" or method == "POST") then
+      body = ""                -- sends Content-Length: 0
+   end
+   if method == "HEAD" then
+      e:setopt_nobody(true)
+   elseif source then
+      e:setopt_upload(true)
+      e:setopt_infilesize_large(source.size)
+      e:setopt_upload_buffersize(self.uploadBufferSize)
+      if method ~= "PUT" then e:setopt_customrequest(method) end
+   elseif body then
+      e:setopt_postfields(body)
+      if method ~= "POST" then e:setopt_customrequest(method) end
+   elseif method ~= "GET" then
+      e:setopt_customrequest(method)
+   end
+
+   -- why a transfer stopped, when it was us
+   local stop
+   if source then
+      e:setopt_readfunction(function(n)
+            local s, rerr = source.read(n)
+            if s == nil and rerr ~= nil then
+               stop = { errors.fail(tostring(rerr), {
+                                       provider = "local",
+                                       kind = "Invalid",
+                                       code = "ReadError" }) }
+               return false
+            end
+            return s or ""
+      end)
+   end
+
+   local status, headers, chunks, sunk = nil, {}, {}, false
+   e:setopt_headerfunction(function(line)
+         local code = line:match("^HTTP/[%d%.]+%s+(%d+)")
+         if code then
+            -- a new response, e.g. after a proxy's CONNECT
+            status, headers = tonumber(code), {}
+            return
+         end
+         local k, v = line:match("^([^:]+):%s*(.-)%s*$")
+         if k then
+            k = k:lower()
+            headers[k] = headers[k] and (headers[k] .. ", " .. v) or v
+         end
+   end)
+   e:setopt_writefunction(function(chunk)
+         -- only a success goes to the user's sink; an error document is
+         -- collected for the backend
+         if req.sink and status and status >= 200 and status < 300 then
+            sunk = true
+            local ok, msg, info = req.sink(chunk)
+            if ok == nil and msg ~= nil then
+               stop = { nil, msg, info or errors.info({
+                                      provider = "local",
+                                      kind = "Invalid",
+                                      code = "WriteError" }) }
+               return false
+            end
+         else
+            chunks[#chunks + 1] = chunk
+         end
+         return true
+   end)
+   if req.progress then
+      e:setopt_noprogress(false)
+      e:setopt_progressfunction(function(dlTotal, dlNow, ulTotal, ulNow)
+            local done, total = dlNow, dlTotal
+            if source or ulTotal > 0 then done, total = ulNow, ulTotal end
+            if req.progress(math.floor(done), math.floor(total)) == false
+            then
+               stop = { errors.aborted(self.provider) }
+               return false
+            end
+            return true
+      end)
+   end
+
+   local ok, err = e:perform()
+   if not ok then
+      if stop then
+         return stop[1], stop[2], stop[3], sunk
+      end
+      local _, msg, info = errors.fromCurl(err, self.provider)
+      return nil, msg, info, sunk
+   end
+   status = e:getinfo_response_code()
+   local respBody
+   if not (req.sink and status >= 200 and status < 300) then
+      respBody = table.concat(chunks)
+   end
+   return status, headers, respBody, sunk
+end
+
+-- seconds to wait before attempt n + 1
+function Client:delay(n, headers)
+   local after = headers and headers["retry-after"]
+   if after then
+      local s = tonumber(after)
+      if not s then
+         local t = util.parseHttpDate(after)
+         s = t and (t - os.time()) or nil
+      end
+      if s then return math.max(0, math.min(s, self.maxDelay)) end
+   end
+   local d = math.min(0.5 * 2 ^ (n - 1), self.maxDelay)
+   return d / 2 + math.random() * d / 2
+end
+
+--- Send a request, with retries.
+--
+-- A request is repeated only when `req.idempotent` is set, the failure
+-- is retryable (a `Throttled`, `Server`, `Timeout` or `Transport`
+-- failure, or a status of 408, 429, 500, 502, 503 or 504), no bytes
+-- reached `req.sink` yet and the source, if any, can `rewind()`.
+-- `Retry-After` is honored; otherwise the wait doubles from 0.5 s with
+-- some randomness.
+--
+-- An HTTP status is not a failure here: any response is returned, and
+-- the backend maps it.
+--
+-- @tab req the request
+-- @string[opt="GET"] req.method
+-- @string req.url the full URL
+-- @tab[opt] req.headers `{name = value}`, names as sent
+-- @string[opt] req.body the request body
+-- @tab[opt] req.source a source for the request body, see
+-- `lcloud.core.stream`
+-- @func[opt] req.sink receives the body of a 2xx response; without
+-- it, the body is returned as a string
+-- @func[opt] req.progress `function(done, total)`; `false` aborts
+-- @bool[opt] req.idempotent whether the request may be repeated
+-- @treturn ?int status
+-- @treturn tab|string headers with lower-case names, or the message
+-- @treturn ?string|tab body (`nil` when sunk), or the info table
+function Client:request(req)
+   checkRequest(req)
+   local attempt = 0
+   while true do
+      attempt = attempt + 1
+      local status, headers, body, sunk = self:once(req)
+      local retryable
+      if status then
+         retryable = errors.isRetryableStatus(status)
+      else
+         retryable = body.retryable
+      end
+      local canRetry = retryable and req.idempotent and not sunk
+         and attempt <= self.retries
+      if canRetry and req.source then
+         canRetry = type(req.source.rewind) == "function"
+            and req.source.rewind() == true
+      end
+      if not canRetry then
+         if status then return status, headers, body end
+         return nil, headers, body
+      end
+      self.sleep(self:delay(attempt, status and headers or nil))
+   end
+end
+
+--- Close the curl handle; the client makes a new one when needed.
+function Client:close()
+   if self.easy then
+      self.easy:close()
+      self.easy = nil
+   end
+end
+
+local default
+
+--- Send a request with a shared default client.
+-- @tab req as for `Client:request`
+-- @return as for `Client:request`
+function M.request(req)
+   default = default or M.new()
+   return default:request(req)
+end
+
+return M
