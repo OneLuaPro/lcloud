@@ -177,6 +177,77 @@ describe("lcloud", function()
       end)
    end)
 
+   describe("real folders (hierarchical namespace)", function()
+      local hfs
+
+      local function setupFs(deleteTree)
+         hfs = lcloud.new()
+         assert.is_true(hfs:auth("memory", { buckets = { "h" },
+                                             folders = true,
+                                             deleteTree = deleteTree }))
+         for _, k in ipairs({ "a/b/c.txt", "a/b/d/e.txt", "a/f.txt" }) do
+            assert(hfs:write("mem://h/" .. k, k))
+         end
+         assert(hfs:write("mem://h/empty/x.txt", "x"))
+         assert(hfs:rm("mem://h/empty/x.txt"))   -- leaves folder "empty"
+      end
+
+      it("hides folders in listings and stats them as directories",
+         function()
+            setupFs(true)
+            local list = assert(hfs:ls("mem://h/a", { recursive = true }))
+            local keys = {}
+            for _, e in ipairs(list) do keys[#keys + 1] = e.key end
+            assert.are.same({ "a/b/c.txt", "a/b/d/e.txt", "a/f.txt" }, keys)
+            local st = assert(hfs:stat("mem://h/a/b"))
+            assert.are.equal("directory", st.mode)
+            assert.are.equal("directory", hfs:stat("mem://h/empty").mode)
+            assert.is_true(hfs:exists("mem://h/a/b"))
+            assert.is_true(hfs:exists("mem://h/empty"))
+            assert.is_true(hfs:exists("mem://h/a/"))
+         end)
+
+      it("removes a tree with deleteTree, folders included", function()
+         setupFs(true)
+         assert.is_true(hfs:rm("mem://h/a", { recursive = true }))
+         local hb = hfs.backends.memory
+         assert.is_nil(hb.store.buckets.h["a"])
+         assert.is_nil(hb.store.buckets.h["a/b"])
+         assert.is_false(hfs:exists("mem://h/a"))
+         local trees = 0
+         for _, c in ipairs(hb.calls) do
+            if c == "deleteTree" then trees = trees + 1 end
+         end
+         assert.are.equal(1, trees)
+      end)
+
+      it("deletes children first without deleteTree, but cannot see "
+            .. "folders", function()
+         setupFs(false)
+         local hb = hfs.backends.memory
+         local order = {}
+         local delete = hb.delete
+         hb.delete = function(self, bucket, key)
+            order[#order + 1] = key
+            return delete(self, bucket, key)
+         end
+         -- the hidden folders a/b and a/b/d stay, so a cannot go: a
+         -- backend with real folders must offer deleteTree
+         local r, _, info = hfs:rm("mem://h/a", { recursive = true })
+         assert.is_nil(r)
+         assert.are.equal("Conflict", info.kind)
+         assert.are.same({ "a/f.txt", "a/b/d/e.txt", "a/b/c.txt", "a" },
+                         order)
+      end)
+
+      it("reports a folder that is not empty", function()
+         setupFs(true)
+         local r, _, info = hfs:rm("mem://h/a/b")
+         assert.is_nil(r)
+         assert.are.equal("Conflict", info.kind)
+      end)
+   end)
+
    describe("glob patterns", function()
       local m = lcloud.globMatch
       it("match like a shell", function()

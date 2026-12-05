@@ -133,7 +133,7 @@ Wrong arguments raise `error()`. For Azure, `bucket` is the container;
 | Method | Arguments | Returns |
 |---|---|---|
 | `new(cfg, opts)` | `cfg` from `fs:auth`, `opts` with `proxy`, `timeout`, `retries` | backend object |
-| `head(bucket, key)` | | `{size, modification, etag, contentType, metadata}` |
+| `head(bucket, key)` | | `{size, modification, etag, contentType, metadata}`; `directory = true` for a real folder (see below) |
 | `get(bucket, key, o)` | `o.sink`, `o.range = {first, last}` (`last` optional: to the end), `o.progress` | without `sink` the content as a string, else `true` |
 | `put(bucket, key, src, o)` | `src` string or source; `o.contentType`, `o.metadata`, `o.progress` | `{etag}` |
 | `delete(bucket, key)` | | `true`, also when the object was missing |
@@ -144,6 +144,7 @@ Wrong arguments raise `error()`. For Azure, `bucket` is the container;
 | `mpComplete(h)` | | `{etag}` |
 | `mpAbort(h)` | | `true`, only once nothing is left open (Azure: see below) |
 | `presign(bucket, key, o)` | `o.expires` (seconds), `o.method` (`GET` or `PUT`) | URL |
+| `deleteTree(bucket, prefix)` (optional) | `prefix` ends in `/` | `true` once everything below `prefix` is gone, real folders included |
 
 Plus the table `limits` with `minPart`, `maxPart`, `maxParts`,
 `maxSinglePut` (bytes). The API chooses between `put` and the `mp*`
@@ -162,6 +163,25 @@ Rules for all backends:
   token), the method returns `nil, errmsg, {kind = "NotSupported"}`.
 - Secrets never show up in messages: a backend adds its keys, tokens
   and secrets to an `errors.newMasker()` and masks every `errmsg`.
+
+**Real folders.** An Azure account with a hierarchical namespace
+(ADLS Gen2) has folders as entries of their own: writing `a/b/c.txt`
+creates `a` and `a/b`, a folder can only be deleted once it is empty,
+and deleting the files leaves the folders behind. lcloud keeps the
+object-store view (decided 2026-12-05):
+
+- `list` returns objects only; a backend drops real folders from
+  `items` (Azure: `hdi_isfolder` in the metadata). With a delimiter,
+  a folder with entries still shows up in `prefixes`. Because of the
+  filter a page may be empty while `next` is set.
+- `head` on a real folder returns `directory = true`; `fs:stat` then
+  gives `mode = "directory"` and `fs:exists` is true, also for an
+  empty folder.
+- A backend with real folders implements `deleteTree`, which removes
+  everything below a prefix, children before parents, folders
+  included. `fs:rm` with `recursive = true` uses it; without it, the
+  API deletes the listed objects in descending key order (children
+  first) and then the object itself.
 
 Azure cannot delete single uncommitted blocks. Its `mpAbort` removes
 them when no blob exists under the key (by committing an empty block
