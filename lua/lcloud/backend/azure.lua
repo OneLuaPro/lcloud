@@ -471,7 +471,8 @@ end
 --- Attributes of a blob.
 -- @string container
 -- @string key the blob name
--- @treturn tab `{size, modification, etag, contentType, metadata}`
+-- @treturn tab `{size, modification, etag, contentType, metadata}`,
+-- plus `directory = true` for a real folder of a hierarchical namespace
 function Backend:head(container, key)
    checkName(container, key)
    local status, h, info = self:call({ method = "HEAD",
@@ -482,12 +483,14 @@ function Backend:head(container, key)
       local name = k:match("^x%-ms%-meta%-(.+)$")
       if name then metadata[name] = v end
    end
+   local folder = metadata.hdi_isfolder
    return {
       size = tonumber(h["content-length"]),
       modification = util.parseHttpDate(h["last-modified"]),
       etag = unquote(h["etag"]),
       contentType = h["content-type"],
       metadata = metadata,
+      directory = folder ~= nil and folder:lower() == "true" or nil,
    }
 end
 
@@ -543,38 +546,7 @@ function Backend:put(container, key, src, o)
    return { etag = unquote(h["etag"]) }
 end
 
--- Whether the account has a hierarchical namespace (Data Lake Storage
--- Gen2). Asked once per container; when the question fails, the
--- answer is no.
-function Backend:hierarchical(container)
-   self.hns = self.hns or {}
-   if self.hns[container] == nil then
-      local status, h = self:call({
-            method = "GET", container = container,
-            query = { restype = "account", comp = "properties" } })
-      self.hns[container] = status ~= nil
-         and (h["x-ms-is-hns-enabled"] or ""):lower() == "true"
-   end
-   return self.hns[container]
-end
-
--- With a hierarchical namespace, Azure keeps the parent directories of
--- a blob as entries of their own. Remove the ones left empty, deepest
--- first; a directory that is not empty stops the walk.
-function Backend:pruneParents(container, key)
-   local dir = key:match("^(.*)/[^/]*$")
-   while dir and dir ~= "" do
-      local status, _, info = self:call({
-            method = "DELETE", container = container, key = dir })
-      if not status and info.kind ~= "NotFound" then break end
-      dir = dir:match("^(.*)/[^/]*$")
-   end
-end
-
 --- Delete a blob with its snapshots.
--- With a hierarchical namespace, the parent directories that the
--- deletion leaves empty are removed too, so that no empty directories
--- show up as objects.
 -- @string container
 -- @string key the blob name
 -- @treturn bool `true`, also when the blob was missing
@@ -587,22 +559,12 @@ function Backend:delete(container, key)
                           and info.code ~= "ContainerNotFound") then
       return nil, msg, info
    end
-   if key:find("/", 1, true) and self:hierarchical(container) then
-      self:pruneParents(container, key)
-   end
    return true
 end
 
---- List blobs.
--- Directory entries of a hierarchical namespace (metadata
--- `hdi_isfolder`) are left out; only objects are items.
--- @string container
--- @string[opt] prefix
--- @tab[opt] o `delimiter`, `maxKeys`, `token`
--- @treturn tab `{items, prefixes, next}`
-function Backend:list(container, prefix, o)
-   checkName(container)
-   o = o or {}
+-- One page of a listing, real folders included: `{items, prefixes,
+-- next}` where a folder item has `folder = true`.
+function Backend:listPage(container, prefix, o)
    local query = { restype = "container", comp = "list",
                    include = "metadata" }
    if prefix and prefix ~= "" then query.prefix = prefix end
@@ -625,16 +587,14 @@ function Backend:list(container, prefix, o)
    local blobs = xml.find(res, "Blobs")
    for _, n in ipairs(xml.all(blobs, "Blob")) do
       local folder = xml.text(n, "Metadata/hdi_isfolder")
-      if not (folder and folder:lower() == "true") then
-         out.items[#out.items + 1] = {
-            key = xml.text(n, "Name"),
-            size = tonumber(xml.text(n, "Properties/Content-Length"))
-               or 0,
-            modification = util.parseHttpDate(
-               xml.text(n, "Properties/Last-Modified")),
-            etag = unquote(xml.text(n, "Properties/Etag")),
-         }
-      end
+      out.items[#out.items + 1] = {
+         key = xml.text(n, "Name"),
+         size = tonumber(xml.text(n, "Properties/Content-Length")) or 0,
+         modification = util.parseHttpDate(
+            xml.text(n, "Properties/Last-Modified")),
+         etag = unquote(xml.text(n, "Properties/Etag")),
+         folder = folder ~= nil and folder:lower() == "true" or nil,
+      }
    end
    for _, n in ipairs(xml.all(blobs, "BlobPrefix")) do
       out.prefixes[#out.prefixes + 1] = xml.text(n, "Name")
@@ -642,6 +602,77 @@ function Backend:list(container, prefix, o)
    local nextMarker = xml.text(res, "NextMarker")
    if nextMarker and nextMarker ~= "" then out.next = nextMarker end
    return out
+end
+
+--- List blobs.
+-- Real folders of a hierarchical namespace (metadata `hdi_isfolder`)
+-- are left out, so a page may be empty while `next` is set.
+-- @string container
+-- @string[opt] prefix
+-- @tab[opt] o `delimiter`, `maxKeys`, `token`
+-- @treturn tab `{items, prefixes, next}`
+function Backend:list(container, prefix, o)
+   checkName(container)
+   local page, msg, info = self:listPage(container, prefix, o or {})
+   if not page then return nil, msg, info end
+   local items = {}
+   for _, item in ipairs(page.items) do
+      if not item.folder then items[#items + 1] = item end
+   end
+   page.items = items
+   return page
+end
+
+--- Delete everything below a prefix, real folders included.
+-- Entries go in descending name order, so children go before their
+-- parents. A real folder named by the prefix itself (without the
+-- trailing `/`) goes last.
+-- @string container
+-- @string prefix ends in `/`, or `""` for the whole container
+-- @treturn bool `true`
+function Backend:deleteTree(container, prefix)
+   checkName(container)
+   if type(prefix) ~= "string"
+      or (prefix ~= "" and prefix:sub(-1) ~= "/") then
+      error("azure: deleteTree needs a prefix ending in '/'", 2)
+   end
+   local entries, token = {}, nil
+   repeat
+      local page, msg, info = self:listPage(container, prefix,
+                                            { token = token })
+      if not page then return nil, msg, info end
+      for _, item in ipairs(page.items) do
+         entries[#entries + 1] = item
+      end
+      token = page.next
+   until not token
+   table.sort(entries, function(x, y) return x.key > y.key end)
+   for _, item in ipairs(entries) do
+      local ok, msg, info
+      if item.folder then
+         ok, msg, info = self:deleteFolder(container, item.key)
+      else
+         ok, msg, info = self:delete(container, item.key)
+      end
+      if not ok then return nil, msg, info end
+   end
+   if prefix ~= "" then
+      local name = prefix:sub(1, -2)
+      local st = self:head(container, name)
+      if st and st.directory then
+         local ok, msg, info = self:deleteFolder(container, name)
+         if not ok then return nil, msg, info end
+      end
+   end
+   return true
+end
+
+-- delete an empty real folder; a missing one is fine
+function Backend:deleteFolder(container, key)
+   local status, msg, info = self:call({
+         method = "DELETE", container = container, key = key })
+   if status or info.kind == "NotFound" then return true end
+   return nil, msg, info
 end
 
 --- Copy a blob within the account, on the server.
