@@ -25,6 +25,11 @@
 -- and `AZURE_STORAGE_ACCOUNT`; when none are set, `new` fails with kind
 -- `Auth` and code `NoCredentials`.
 --
+-- An account with a hierarchical namespace (ADLS Gen2) has real
+-- folders. `list` leaves them out, `head` reports one with
+-- `directory = true`, and `deleteTree` removes them with everything
+-- below (see "Real folders" in `doc/design.md`).
+--
 -- Internal module; scripts use it through `lcloud`.
 -- @module lcloud.backend.azure
 
@@ -117,7 +122,7 @@ local signedHeaders = {
    "if-match", "if-none-match", "if-unmodified-since", "range",
 }
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- signatures and settings
 
 --- Parse a connection string.
@@ -223,7 +228,7 @@ local function checkString(cfg, name)
    return v
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- backend
 
 local Backend = {}
@@ -468,11 +473,21 @@ local function putHeaders(o, prefix, headers)
    return headers
 end
 
+--- The backend object, made by `new`.
+--
+-- It has the methods of the backend interface in `doc/design.md` and
+-- the table `limits`. Each method returns its result, or
+-- `nil, errmsg, info` on a failure of the service; wrong arguments
+-- raise an error.
+-- @type Backend
+
 --- Attributes of a blob.
 -- @string container
 -- @string key the blob name
--- @treturn tab `{size, modification, etag, contentType, metadata}`,
+-- @treturn ?tab `{size, modification, etag, contentType, metadata}`,
 -- plus `directory = true` for a real folder of a hierarchical namespace
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:head(container, key)
    checkName(container, key)
    local status, h, info = self:call({ method = "HEAD",
@@ -497,9 +512,11 @@ end
 --- Read a blob or a part of it.
 -- @string container
 -- @string key the blob name
--- @tab[opt] o `sink`, `range = {first, last}` (`last` optional),
--- `progress`
--- @return the content as a string without `sink`, else `true`
+-- @tab[opt] o `sink`, `range = {first, last}` (bytes from 0, `last`
+-- included and optional), `progress`
+-- @treturn ?string|bool the content without `sink`, else `true`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:get(container, key, o)
    checkName(container, key)
    o = o or {}
@@ -525,8 +542,11 @@ end
 -- @string container
 -- @string key the blob name
 -- @param src a string or a source
--- @tab[opt] o `contentType`, `metadata`, `progress`
--- @treturn tab `{etag}`
+-- @tab[opt] o `contentType` (default `application/octet-stream`),
+-- `metadata` (`{name = value}`, sent as `x-ms-meta-*`), `progress`
+-- @treturn ?tab `{etag}`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:put(container, key, src, o)
    checkName(container, key)
    o = o or {}
@@ -549,7 +569,10 @@ end
 --- Delete a blob with its snapshots.
 -- @string container
 -- @string key the blob name
--- @treturn bool `true`, also when the blob was missing
+-- @treturn ?bool `true`, also when the blob was missing (but not when
+-- the container is)
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:delete(container, key)
    checkName(container, key)
    local status, msg, info = self:call({
@@ -609,8 +632,13 @@ end
 -- are left out, so a page may be empty while `next` is set.
 -- @string container
 -- @string[opt] prefix
--- @tab[opt] o `delimiter`, `maxKeys`, `token`
--- @treturn tab `{items, prefixes, next}`
+-- @tab[opt] o `delimiter`, `maxKeys` (Azure returns at most 5000),
+-- `token` (the `next` of the page before)
+-- @treturn ?tab `{items, prefixes, next}`; `items[i]` is `{key, size,
+-- modification, etag}`, `prefixes[i]` a string, `next` the token of
+-- the next page or `nil`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:list(container, prefix, o)
    checkName(container)
    local page, msg, info = self:listPage(container, prefix, o or {})
@@ -629,7 +657,9 @@ end
 -- trailing `/`) goes last.
 -- @string container
 -- @string prefix ends in `/`, or `""` for the whole container
--- @treturn bool `true`
+-- @treturn ?bool `true`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:deleteTree(container, prefix)
    checkName(container)
    if type(prefix) ~= "string"
@@ -681,7 +711,10 @@ end
 -- @string sk source blob
 -- @string db target container
 -- @string dk target blob
--- @treturn bool `true`
+-- @treturn ?bool `true`; a copy still pending after an hour fails with
+-- kind `Timeout` and code `CopyPending`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:copy(sb, sk, db, dk)
    checkName(sb, sk)
    checkName(db, dk)
@@ -719,7 +752,7 @@ end
 -- @string container
 -- @string key the blob name
 -- @tab[opt] o `contentType`, `metadata`
--- @treturn tab the upload handle
+-- @treturn tab the upload handle; it never fails
 function Backend:mpCreate(container, key, o) -- luacheck: ignore self
    checkName(container, key)
    o = o or {}
@@ -736,9 +769,11 @@ end
 --- Upload one block.
 -- @tab h the handle of `mpCreate`
 -- @int n the part number, from 1
--- @tab src a source of fixed size
--- @func[opt] progress
--- @treturn bool `true`
+-- @tab src a source of fixed size (not a string)
+-- @func[opt] progress `function(done, total)`; `false` aborts
+-- @treturn ?bool `true`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:mpPart(h, n, src, progress)
    if type(h) ~= "table" or not h.parts then
       error("azure: mpPart needs an upload handle", 2)
@@ -773,7 +808,9 @@ end
 
 --- Commit the blocks as the blob.
 -- @tab h the handle of `mpCreate`
--- @treturn tab `{etag}`
+-- @treturn ?tab `{etag}`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:mpComplete(h)
    if type(h) ~= "table" or not h.parts then
       error("azure: mpComplete needs an upload handle", 2)
@@ -796,7 +833,9 @@ end
 -- which discards the blocks. An existing blob stays untouched; Azure
 -- discards its uncommitted blocks after a week.
 -- @tab h the handle of `mpCreate`
--- @treturn bool `true`
+-- @treturn ?bool `true`
+-- @treturn ?string message
+-- @treturn ?tab info
 function Backend:mpAbort(h)
    if type(h) ~= "table" or not h.parts then
       error("azure: mpAbort needs an upload handle", 2)
@@ -831,8 +870,11 @@ end
 -- For `PUT`, the client must send `x-ms-blob-type: BlockBlob`.
 -- @string container
 -- @string key the blob name
--- @tab o `expires` (seconds), `method` (`"GET"` or `"PUT"`)
--- @treturn string the URL
+-- @tab[opt] o `expires` (seconds, default 3600), `method` (`"GET"` or
+-- `"PUT"`)
+-- @treturn ?string the URL; no request is sent
+-- @treturn ?string message
+-- @treturn ?tab info with kind `NotSupported`
 function Backend:presign(container, key, o)
    checkName(container, key)
    o = o or {}

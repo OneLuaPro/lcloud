@@ -13,6 +13,10 @@
 -- * The request id is in `x-guploader-uploadid`.
 -- * Deleting a missing object answers 404 `NoSuchKey`; `delete`
 --   returns `true` for it, as the S3 backend does anyway.
+-- * Path-style URLs are the default (`urlStyle = "path"`).
+--
+-- A presigned URL lives at most 7 days, as with S3. Cloud Storage
+-- answers an expired one with 400 `ExpiredToken` (S3 with 403).
 --
 -- Methods, results and `limits` are those of the S3 backend; the
 -- limits of S3 are kept on purpose although Cloud Storage takes larger
@@ -59,7 +63,8 @@ local extraKinds = {
 local kindOfCode = util.copy(s3.kindOfCode)
 for code, kind in pairs(extraKinds) do kindOfCode[code] = kind end
 
---- What sets Cloud Storage apart from AWS S3 (see `s3.flavor`).
+--- What sets Cloud Storage apart from AWS S3; see `s3.flavor`.
+-- @table flavor
 M.flavor = {
    provider = "gcs",
    kindOfCode = kindOfCode,
@@ -76,8 +81,9 @@ local fields = { keyId = true, secret = true, endpoint = true,
 -- `endpoint` (default `https://storage.googleapis.com`, e.g. for an
 -- emulator), `urlStyle` (`"path"`, the default, or `"vhost"`).
 --
--- Without `cfg` the backend reads `GCS_HMAC_ACCESS_ID` and
--- `GCS_HMAC_SECRET`.
+-- Other fields raise an error. Without `cfg` the backend reads
+-- `GCS_HMAC_ACCESS_ID` and `GCS_HMAC_SECRET`; when they are unset,
+-- `new` fails with kind `Auth` and code `NoCredentials`.
 -- @tab[opt] cfg credentials and settings
 -- @tab[opt] opts `proxy`, `timeout` and `retries` for `http.new`
 -- @treturn ?tab the backend object

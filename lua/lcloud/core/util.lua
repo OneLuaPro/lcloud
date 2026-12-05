@@ -11,7 +11,7 @@ if not okLuv then luv = nil end
 local okSocket, socket = pcall(require, "socket")
 if not okSocket then socket = nil end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- environment
 
 --- Read an environment variable.
@@ -23,7 +23,7 @@ function M.var(name)
    return v
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- URI encoding
 
 --- Percent-encode a string the way AWS and Azure sign it.
@@ -68,7 +68,7 @@ function M.queryString(query)
    return table.concat(parts, "&")
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- time formats; all times are UTC seconds since the epoch, as
 -- os.time() gives them
 
@@ -164,7 +164,7 @@ function M.parseIsoDate(s)
    return t
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- clock
 
 --- Wall clock in seconds, with sub-second resolution when luv or
@@ -191,7 +191,7 @@ function M.sleep(s)
    end
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- tables
 
 --- Shallow copy of a table.

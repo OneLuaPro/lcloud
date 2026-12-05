@@ -242,8 +242,8 @@ end
 -- is retryable (a `Throttled`, `Server`, `Timeout` or `Transport`
 -- failure, or a status of 408, 429, 500, 502, 503 or 504), no bytes
 -- reached `req.sink` yet and the source, if any, can `rewind()`.
--- `Retry-After` is honored; otherwise the wait doubles from 0.5 s with
--- some randomness.
+-- `Retry-After` is honored up to `defaults.maxDelay`; otherwise the
+-- wait doubles from 0.5 s with some randomness, up to the same limit.
 --
 -- An HTTP status is not a failure here: any response is returned, and
 -- the backend maps it.

@@ -8,14 +8,15 @@
 --     if not ok then print(err, info.kind) end
 --
 -- URIs have the form `scheme://bucket/key`; the schemes are `s3`,
--- `az` (Azure; the bucket is the container) and `gs`.
+-- `az` (Azure; the bucket is the container) and `gs`. A URI that ends
+-- in `/`, or names only the bucket, names a "directory".
 --
 -- Misuse of the API raises `error()`. A failure of the service, the
 -- network or a local file returns `nil, errmsg, info`; see
--- `lcloud.core.errors` for the `info` table.
+-- `lcloud.core.errors` for the `info` table. Scripts test `info.kind`.
 --
 -- Several accounts of one provider need several `fs` objects, one per
--- account.
+-- account. `fs:path` wraps a URI in a `lcloud.path.CloudPath`.
 -- @module lcloud
 
 local errors = require "lcloud.core.errors"
@@ -111,9 +112,11 @@ Fs.__index = Fs
 -- @int[opt=60] opts.timeout seconds without progress before a
 -- transfer fails
 -- @int[opt=3] opts.retries repeats of a failed idempotent request
--- @int[opt] opts.chunkSize part size of uploads in bytes
--- @int[opt] opts.maxReadBytes the most bytes `fs:read` returns
--- @treturn fs
+-- @int[opt] opts.chunkSize part size of multipart uploads in bytes;
+-- see `defaults`
+-- @int[opt] opts.maxReadBytes the most bytes `fs:read` returns; see
+-- `defaults`
+-- @treturn Fs the `fs` object
 function lcloud.new(opts)
    opts = checkOpts(opts, "lcloud.new")
    local fs = setmetatable({}, Fs)
@@ -128,12 +131,32 @@ function lcloud.new(opts)
    return fs
 end
 
+--- The `fs` object.
+--
+-- `lcloud.new` makes it; every method takes URIs of the providers
+-- that `fs:auth` was called for. Each method returns its result, or
+-- `nil, errmsg, info` on a failure of the service, the network or a
+-- local file.
+-- @type Fs
+
 --- Set the credentials of a provider.
 --
--- `cfg` goes unchanged to the backend. Without `cfg`, the backend
--- reads the environment variables of the luasql checks, e.g.
--- `AWS_ACCESS_KEY_ID` or `AZURE_STORAGE_CONNECTION_STRING`. See
--- `doc/design.md` for the fields of each provider.
+-- `cfg` goes unchanged to the backend; its fields are described in
+-- `lcloud.backend.s3.new`, `lcloud.backend.azure` and
+-- `lcloud.backend.gcs.new`. Without `cfg`, the backend reads the
+-- environment variables of the luasql checks:
+--
+-- * `s3`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optionally
+--   `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL`
+-- * `azure`: `AZURE_STORAGE_CONNECTION_STRING`, or else
+--   `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and
+--   `AZURE_STORAGE_ACCOUNT` (service principal)
+-- * `gcs`: `GCS_HMAC_ACCESS_ID` and `GCS_HMAC_SECRET` (HMAC key)
+--
+-- Without `cfg` and without these variables, the result is a failure
+-- of kind `Auth` and code `NoCredentials`. A `cfg` with wrong fields
+-- raises an error. A second call for the same provider replaces the
+-- credentials.
 -- @string provider `"s3"`, `"azure"` or `"gcs"`
 -- @tab[opt] cfg the credentials and settings
 -- @treturn ?bool `true`
@@ -214,10 +237,12 @@ local function listAll(b, bucket, prefix, delimiter, fn)
    return true
 end
 
---- Whether an object or a "directory" (a prefix with objects below it)
--- exists. For a bucket URI, whether the bucket exists.
+--- Whether an object or a "directory" exists.
+-- A "directory" is a prefix with objects below it, or a real folder of
+-- an Azure account with a hierarchical namespace, also an empty one.
+-- For a bucket URI, whether the bucket exists.
 -- @string uri
--- @treturn ?bool
+-- @treturn ?bool `true` or `false`
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:exists(uri)
@@ -241,9 +266,13 @@ end
 --- Attributes of an object, named as in `lfs.attributes`.
 -- A prefix with objects below it, or a real folder of a storage with
 -- a hierarchical namespace, gives `mode = "directory"`.
+-- A missing object fails with kind `NotFound`.
 -- @string uri
 -- @treturn ?tab `{size, modification, mode, etag, contentType,
--- metadata}`; `modification` is UTC seconds as from `os.time()`
+-- metadata}`; `modification` is UTC seconds as from `os.time()`,
+-- `mode` is `"file"` or `"directory"`, `metadata` has lower-case names
+-- without the provider's prefix; a "directory" has only `size = 0`,
+-- `mode`, `metadata = {}` and, for a real folder, `modification`
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:stat(uri)
@@ -278,12 +307,16 @@ function Fs:stat(uri)
 end
 
 --- List a "directory".
+-- Real folders of an Azure account with a hierarchical namespace show
+-- up as `"directory"` entries when they have entries of their own;
+-- `recursive` lists objects only.
 -- @string uri a bucket or a prefix; a missing trailing slash is added
 -- @tab[opt] opts
 -- @bool[opt=false] opts.recursive everything below, not just one level
 -- @treturn ?tab list of entries sorted by URI; each is `{uri, key,
 -- name, size, modification, etag, mode}` with `mode` `"file"` or
--- `"directory"`
+-- `"directory"`; `uri` has no trailing slash, `key` keeps it for a
+-- "directory", and a "directory" has `size = 0`
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:ls(uri, opts)
@@ -307,7 +340,7 @@ function Fs:ls(uri, opts)
    return out
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- glob
 
 -- match a key against a glob: `*` and `?` stay within one level,
@@ -374,6 +407,12 @@ local function globMatch(pat, s)
    end
    return match(1, 1)
 end
+--- Match a key against a glob pattern, as `fs:glob` does.
+-- Exposed for the tests; not part of the API.
+-- @string pat the pattern
+-- @string s the key
+-- @treturn bool
+-- @local
 lcloud.globMatch = globMatch
 
 --- Find objects by a glob pattern.
@@ -383,9 +422,13 @@ lcloud.globMatch = globMatch
 --
 --     for uri in fs:glob("s3://bucket/logs/**/*.csv") do print(uri) end
 --
+-- The listing starts at the part of the key before the first
+-- wildcard and goes through all levels below it, so a wildcard early
+-- in the key lists much.
 -- @string pattern a URI with wildcards in the key
 -- @treturn ?function an iterator over the matching URIs, sorted; the
--- second value of each step is the entry as in `fs:ls`
+-- second value of each step is the entry as in `fs:ls`; all matches
+-- are collected before the first step
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:glob(pattern)
@@ -410,16 +453,17 @@ function Fs:glob(pattern)
    end
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- reading and writing
 
 --- Read an object, or a range of it, into a string.
--- @string uri
+-- @string uri the object; must not end in `/`
 -- @tab[opt] opts
 -- @int[opt] opts.offset first byte, from 0
 -- @int[opt] opts.length how many bytes; default up to the end
--- @int[opt] opts.maxBytes the most bytes accepted; more fails with
--- kind `Invalid` and code `TooLarge`
+-- @int[opt] opts.maxBytes the most bytes accepted, default
+-- `maxReadBytes` of `lcloud.new` (100 MiB); more fails with kind
+-- `Invalid` and code `TooLarge`
 -- @func[opt] opts.progress `function(done, total)`; `false` aborts
 -- @treturn ?string the data
 -- @treturn ?string message
@@ -501,7 +545,8 @@ function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider)
 end
 
 --- Write a string to an object.
--- @string uri
+-- Large strings go up in parts, as with `upload`.
+-- @string uri the object; must not end in `/`
 -- @string data
 -- @tab[opt] opts as for `upload`
 -- @treturn ?bool `true`
@@ -527,10 +572,14 @@ end
 -- @string localPath the file
 -- @string uri the target; ending in `/`, the file name is appended
 -- @tab[opt] opts
--- @string[opt] opts.contentType default from the file suffix
--- @tab[opt] opts.metadata `{name = value}`
--- @func[opt] opts.progress `function(done, total)`; `false` aborts
--- @int[opt] opts.chunkSize part size in bytes
+-- @string[opt] opts.contentType default from the suffix of the object
+-- name (e.g. `text/csv` for `.csv`), else `application/octet-stream`
+-- @tab[opt] opts.metadata `{name = value}`; names are sent in lower
+-- case
+-- @func[opt] opts.progress `function(done, total)` over the whole
+-- file; `false` aborts with kind `Aborted`
+-- @int[opt] opts.chunkSize part size in bytes; the provider's
+-- smallest part size and most parts raise it where needed
 -- @treturn ?bool `true`
 -- @treturn ?string message
 -- @treturn ?tab info
@@ -549,9 +598,10 @@ function Fs:upload(localPath, uri, opts)
 end
 
 --- Download an object into a local file.
--- The data goes to a temporary file next to the target first, so a
--- failure leaves an existing file untouched.
--- @string uri
+-- The data goes to `localPath .. ".lcloud-part"` first and replaces
+-- the target at the end, so a failure leaves an existing file
+-- untouched.
+-- @string uri the object; must not end in `/`
 -- @string localPath the file; ending in `/` or `\`, the object name is
 -- appended
 -- @tab[opt] opts
@@ -593,9 +643,11 @@ function Fs:download(uri, localPath, opts)
 end
 
 --- Copy an object.
--- Within one provider and account, the copy happens on the server.
--- Across providers, the data goes through a temporary local file; the
--- progress function then sees the download and then the upload.
+-- Within one provider (one `fs:auth`), the copy happens on the server;
+-- S3 and Cloud Storage copy up to 5 GiB that way, and `progress` is not
+-- called. Across providers, the data goes through a temporary local
+-- file (in `TEMP`, `TMP` or `TMPDIR`); the progress function then sees
+-- the download and then the upload.
 -- @string src source URI
 -- @string dst target URI; ending in `/`, the source name is appended
 -- @tab[opt] opts
@@ -625,7 +677,9 @@ function Fs:copy(src, dst, opts)
 end
 
 --- Remove an object, or everything below a prefix.
--- Removing a missing object is not a failure.
+-- Removing a missing object is not a failure. With `recursive`, the
+-- objects below go first, children before parents; on an Azure account
+-- with a hierarchical namespace the real folders go too.
 -- @string uri
 -- @tab[opt] opts
 -- @bool[opt=false] opts.recursive also everything below `uri/`; needed
@@ -668,7 +722,14 @@ function Fs:rm(uri, opts)
 end
 
 --- A URL that grants access to an object without credentials.
--- @string uri
+--
+-- S3 and Cloud Storage sign the URL with the key; `expires` may be at
+-- most 7 days, more raises an error. Azure makes a service SAS with
+-- an account key; with a SAS token it returns the URL with that token,
+-- which ignores `expires` and `method`; with a service principal the
+-- result is a failure of kind `NotSupported`. A `PUT` to an Azure URL
+-- must send the header `x-ms-blob-type: BlockBlob`.
+-- @string uri the object; must not end in `/`
 -- @tab[opt] opts
 -- @int[opt=3600] opts.expires validity in seconds
 -- @string[opt="GET"] opts.method `"GET"` or `"PUT"`
@@ -693,8 +754,9 @@ function Fs:presign(uri, opts)
 end
 
 --- A `CloudPath` for a URI.
+-- No request is sent.
 -- @string uri
--- @treturn lcloud.path
+-- @treturn lcloud.path.CloudPath
 function Fs:path(uri)
    return pathmod.new(self, uri)
 end

@@ -18,7 +18,15 @@ local util = require "lcloud.core.util"
 
 local M = {}
 
--- the info table of a local file failure
+--- The failure of a local file operation.
+-- `msg` is a message of `io.open` or the like; "No such file" gives
+-- kind `NotFound`, "Permission denied" kind `AccessDenied`, the rest
+-- kind `Invalid`.
+-- @function localFailure
+-- @string msg the message
+-- @return nil
+-- @treturn string `msg`
+-- @treturn tab info with provider `"local"`
 local function localFailure(msg)
    local kind = "Invalid"
    if msg:find("No such file", 1, true) then
@@ -76,7 +84,9 @@ end
 
 --- A source over a part of a local file.
 -- The file is opened on the first read and closed at the end, so many
--- sources over one file can exist at once.
+-- sources over one file can exist at once. Besides `read`, `rewind`
+-- and `digest`, the source has `close()`, which closes the file early,
+-- e.g. after a failed transfer.
 -- @string path the file
 -- @int[opt=0] offset where to start
 -- @int[opt] size how many bytes; default up to the end
@@ -136,7 +146,7 @@ function M.fileSource(path, offset, size, alg)
 
    function src.digest() return result end
 
-   --- Close the file early, e.g. after a failed transfer.
+   -- close the file early, e.g. after a failed transfer
    function src.close()
       if f then f:close(); f = nil end
    end
@@ -187,13 +197,20 @@ function M.fileSink(path)
    return sink, close
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- progress
 
 --- A progress tracker over a sequence of transfers.
 -- It adds up the bytes of all parts of an upload, calls the user's
 -- function at most every `interval` seconds (and always for the last
 -- byte), and remembers when the user aborted.
+--
+-- The tracker has two methods: `tracker:part(base)` returns a
+-- `function(done, total)` for one transfer that starts at `base`
+-- bytes of the sequence, to pass as `progress` to `core.http`;
+-- `tracker:at(done)` reports a fixed position, e.g. after a part, and
+-- returns `false` once the user aborted. `tracker.aborted` is `true`
+-- after an abort.
 -- @tparam ?function fn the user's `function(done, total)`; `false` from
 -- it aborts
 -- @int[opt] total bytes of the whole sequence; without it, the total
@@ -221,10 +238,7 @@ function M.progress(fn, total, interval)
       return true
    end
 
-   --- A function for one transfer that starts at `base` bytes.
-   -- Pass it as `progress` to `core.http`.
-   -- @int base bytes done before this transfer
-   -- @treturn function `(done, total)` of the single transfer
+   -- a function for one transfer that starts at `base` bytes
    function t.part(_, base)
       return function(done, ptotal)
          if t.aborted then return false end
@@ -232,9 +246,7 @@ function M.progress(fn, total, interval)
       end
    end
 
-   --- Report a fixed position, e.g. after a part is finished.
-   -- @int done bytes done in all
-   -- @treturn bool false when the user aborted
+   -- report a fixed position; false when the user aborted
    function t.at(_, done)
       local all = t.total or done
       return report(done, all, done >= all)

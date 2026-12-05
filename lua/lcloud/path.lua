@@ -4,7 +4,7 @@
 -- `s3://my-bucket/export/2026/data.csv`. The schemes are `s3`, `az`
 -- (Azure; the bucket is the container) and `gs`.
 --
--- A `CloudPath` wraps a URI and an `fs` object:
+-- A `CloudPath` wraps a URI and an `fs` object; `fs:path` makes one:
 --
 --     local base = fs:path("s3://my-bucket/export/2026/")
 --     local file = base / "data" / "archive.zip"
@@ -13,8 +13,8 @@
 --
 -- The names follow Penlight's `pl.path` and Python's cloudpathlib. A
 -- trailing slash is dropped: `s3://b/dir/` and `s3://b/dir` are the
--- same path.
--- @classmod lcloud.path
+-- same path. Pure path operations send no request.
+-- @module lcloud.path
 
 local M = {}
 
@@ -58,11 +58,18 @@ end
 --- Make a path.
 -- @tab fs the `fs` object the methods use; may be `nil` for pure path
 -- operations
--- @string uri
+-- @string uri a cloud URI; anything else raises an error
 -- @treturn CloudPath
 function M.new(fs, uri)
    return setmetatable({ fs = fs, _uri = normalize(uri) }, CloudPath)
 end
+
+--- A path in a bucket, bound to an `fs` object.
+--
+-- The methods that call the `fs` object return what the `fs` method
+-- returns, including `nil, errmsg, info` on a failure; a path made
+-- without an `fs` object raises an error there.
+-- @type CloudPath
 
 --- The URI.
 -- @treturn string
@@ -70,6 +77,7 @@ function CloudPath:uri() return self._uri end
 
 CloudPath.__tostring = CloudPath.uri
 
+--- Two paths are equal when their URIs are.
 function CloudPath.__eq(a, b)
    return getmetatable(a) == CloudPath and getmetatable(b) == CloudPath
       and a._uri == b._uri
@@ -224,6 +232,7 @@ function CloudPath:presign(opts)
    return fsOf(self):presign(self._uri, opts)
 end
 
+-- the metatable of paths, for tests and type checks
 M.CloudPath = CloudPath
 
 return M
