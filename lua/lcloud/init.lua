@@ -427,6 +427,7 @@ end
 function Fs:read(uri, opts)
    opts = checkOpts(opts, "read")
    local b, bucket, key = self:resolve(uri)
+   if isDirKey(key) then error("read: URI names no object", 2) end
    local range
    if opts.offset or opts.length then
       local first = opts.offset or 0
