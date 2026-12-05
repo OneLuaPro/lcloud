@@ -1,0 +1,1139 @@
+-- Tests of the Azure backend (lcloud.backend.azure).
+--
+-- Two parts:
+--
+-- * offline: the backend runs against a fake `lcloud.core.http` that
+--   records each request and answers with canned responses. It checks
+--   what goes over the wire (URLs, headers, Shared Key signatures, SAS,
+--   block lists, the token request of a service principal) and how the
+--   answers of Azure become results and failures. The signatures are
+--   checked by an independent implementation in this file, which is
+--   itself checked against vectors of azure-storage-blob.
+-- * Azurite: `spec/contract.lua` against the Azurite emulator, once with
+--   the account key and once with a SAS token, plus a few checks that
+--   need a server that verifies signatures. Azurite is expected at
+--   http://127.0.0.1:10000/devstoreaccount1, or at the blob endpoint in
+--   LCLOUD_TEST_AZURITE; LCLOUD_TEST_AZURITE=0 skips this part. When
+--   Azurite does not answer, the part is pending.
+--
+-- Start Azurite e.g. with
+--
+--     azurite-blob --location <dir> --blobHost 127.0.0.1
+--
+-- The service principal cannot be tried against Azurite; the live test
+-- tests/live/azure.lua covers it.
+
+local crypto = require "lcloud.core.crypto"
+local errors = require "lcloud.core.errors"
+local stream = require "lcloud.core.stream"
+local util = require "lcloud.core.util"
+local realHttp = require "lcloud.core.http"
+
+local MODULE = "lcloud.backend.azure"
+
+local ACCOUNT = "acc"
+local KEY = crypto.base64(string.rep("k", 32))
+local CS = "DefaultEndpointsProtocol=https;AccountName=" .. ACCOUNT
+   .. ";AccountKey=" .. KEY .. ";EndpointSuffix=core.windows.net"
+local HOST = "https://acc.blob.core.windows.net"
+local LOGIN = "https://login.microsoftonline.com"
+
+-- the well-known account of the Azure storage emulators
+local DEV_ACCOUNT = "devstoreaccount1"
+local DEV_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6"
+   .. "tq/K1SZFPTOtr/KBHBeksoGMGw=="
+
+----------------------------------------------------------------------
+-- helpers
+
+-- a header of a request, by name in any case
+local function hdr(headers, name)
+   name = name:lower()
+   for k, v in pairs(headers or {}) do
+      if k:lower() == name and v ~= false then return tostring(v) end
+   end
+end
+
+-- scheme, host, path and the decoded query of a URL
+local function splitUrl(url)
+   local scheme, host, path, qs = url:match("^(%a+)://([^/?]+)([^?]*)%??(.*)$")
+   local query = {}
+   for pair in qs:gmatch("[^&]+") do
+      local k, v = pair:match("^([^=]*)=?(.*)$")
+      query[util.uriDecode(k)] = util.uriDecode(v)
+   end
+   return scheme, host, path, query, qs
+end
+
+local STS_HEADERS = {
+   "content-encoding", "content-language", "content-length", "content-md5",
+   "content-type", "date", "if-modified-since", "if-match",
+   "if-none-match", "if-unmodified-since", "range",
+}
+
+-- the Shared Key signature of a request, computed independently of the
+-- backend; `size` is the length of the body when no Content-Length
+-- header was given (curl sends it then)
+local function sharedKey(account, key, method, url, headers, size)
+   local _, _, path, query = splitUrl(url)
+   local lower = {}
+   for k, v in pairs(headers) do
+      if v ~= false then lower[k:lower()] = tostring(v) end
+   end
+   if not lower["content-length"] and size then
+      lower["content-length"] = tostring(size)
+   end
+   local lines = { method }
+   for _, name in ipairs(STS_HEADERS) do
+      local v = lower[name] or ""
+      if name == "content-length" and v == "0" then v = "" end
+      lines[#lines + 1] = v
+   end
+   local ms = {}
+   for k in pairs(lower) do
+      if k:sub(1, 5) == "x-ms-" then ms[#ms + 1] = k end
+   end
+   table.sort(ms)
+   local canon = {}
+   for _, k in ipairs(ms) do
+      canon[#canon + 1] = k .. ":" .. lower[k] .. "\n"
+   end
+   local resource = "/" .. account .. path
+   local qk = {}
+   for k in pairs(query) do qk[#qk + 1] = k:lower() end
+   table.sort(qk)
+   local lq = {}
+   for k, v in pairs(query) do lq[k:lower()] = v end
+   for _, k in ipairs(qk) do
+      resource = resource .. "\n" .. k .. ":" .. lq[k]
+   end
+   local toSign = table.concat(lines, "\n") .. "\n" .. table.concat(canon)
+      .. resource
+   return crypto.base64(crypto.hmac(crypto.unbase64(key), toSign))
+end
+
+-- check the Authorization header of a recorded request
+local function assertSigned(rec, account, key)
+   local auth = hdr(rec.headers, "Authorization")
+   assert.is_string(auth, "request without Authorization")
+   local acc, sig = auth:match("^SharedKey ([^:]+):(.+)$")
+   assert.are.equal(account or ACCOUNT, acc)
+   assert.are.equal(sharedKey(account or ACCOUNT, key or KEY, rec.method,
+                              rec.url, rec.headers,
+                              rec.body and #rec.body),
+                    sig, "Shared Key signature of " .. rec.method .. " "
+                       .. rec.url)
+end
+
+-- the signature of a service SAS (versions 2020-12-06 and later)
+local function serviceSasSig(key, q, resource)
+   local toSign = table.concat({
+         q.sp or "", q.st or "", q.se or "", resource, q.si or "",
+         q.sip or "", q.spr or "", q.sv or "", q.sr or "", q.sst or "",
+         q.ses or "", q.rscc or "", q.rscd or "", q.rsce or "",
+         q.rscl or "", q.rsct or "" }, "\n")
+   return crypto.base64(crypto.hmac(crypto.unbase64(key), toSign))
+end
+
+-- a service SAS for a container, as a query string
+local function containerSas(account, key, container, perm, seconds)
+   local q = { sp = perm, sv = "2021-12-02", sr = "c",
+               se = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + seconds) }
+   q.sig = serviceSasSig(key, q,
+                         "/blob/" .. account .. "/" .. container)
+   return util.queryString(q)
+end
+
+local function errorXml(code, msg)
+   return '<?xml version="1.0" encoding="utf-8"?><Error><Code>' .. code
+      .. "</Code><Message>" .. (msg or code) .. "\nRequestId:r-1\nTime:"
+      .. "2025-12-05T12:00:00.0000000Z</Message></Error>"
+end
+
+----------------------------------------------------------------------
+-- the fake core.http
+
+-- A fake of lcloud.core.http. `fake.route(rec)` answers each request
+-- with `status, headers, body` (or `nil, msg, info`); headers are
+-- given with lower-case names, as the core returns them. The bodies of
+-- sources are read like curl reads them, progress is called once.
+local function newFake()
+   local fake = { requests = {}, provider = "azure" }
+
+   function fake.route() return 200, {}, "" end
+
+   local function send(req)
+      assert.is_table(req, "request must be a table")
+      assert.is_string(req.url)
+      local body = req.body
+      if req.source then
+         local parts = {}
+         while true do
+            local s = req.source.read(65536)
+            if not s then break end
+            parts[#parts + 1] = s
+         end
+         body = table.concat(parts)
+      end
+      local rec = { method = req.method or "GET", url = req.url,
+                    headers = req.headers or {}, body = body,
+                    idempotent = req.idempotent, req = req }
+      fake.requests[#fake.requests + 1] = rec
+      if req.progress then
+         local n = body and #body or 0
+         if req.progress(n, n) == false then
+            return errors.aborted(fake.provider)
+         end
+      end
+      local status, headers, rbody = fake.route(rec)
+      if status == nil then return nil, headers, rbody end
+      headers, rbody = headers or {}, rbody or ""
+      if rec.method == "HEAD" then rbody = "" end
+      if req.sink and status >= 200 and status < 300 then
+         if #rbody > 0 then
+            local ok, msg, info = req.sink(rbody)
+            if ok == nil and msg ~= nil then return nil, msg, info end
+         end
+         return status, headers, nil
+      end
+      return status, headers, rbody
+   end
+
+   local Client = {}
+   Client.__index = Client
+   function Client.request(_, req) return send(req) end
+   function Client.close() end
+
+   fake.module = {
+      defaults = realHttp.defaults,
+      new = function(opts)
+         fake.opts = opts
+         fake.provider = opts and opts.provider or "lcloud"
+         return setmetatable({}, Client)
+      end,
+      request = send,
+   }
+
+   -- the recorded requests whose URL contains `pattern` (plain)
+   function fake.find(pattern)
+      local out = {}
+      for _, r in ipairs(fake.requests) do
+         if r.url:find(pattern, 1, true) then out[#out + 1] = r end
+      end
+      return out
+   end
+
+   function fake.last() return fake.requests[#fake.requests] end
+
+   function fake.blobRequests()
+      local out = {}
+      for _, r in ipairs(fake.requests) do
+         if not r.url:find("/oauth2/", 1, true) then out[#out + 1] = r end
+      end
+      return out
+   end
+
+   return fake
+end
+
+local function assertFailure(kind, r, msg, info)
+   assert.is_nil(r)
+   assert.is_string(msg)
+   assert.is_table(info)
+   assert.are.equal("azure", info.provider)
+   assert.are.equal(kind, info.kind, msg)
+   assert.are.equal(errors.kinds[kind], info.retryable)
+end
+
+local HTTP_DATE = "Fri, 05 Dec 2025 12:00:00 GMT"
+local HTTP_TIME = util.timegm(2025, 12, 5, 12, 0, 0)
+
+----------------------------------------------------------------------
+-- offline
+
+local available = package.searchpath(MODULE, package.path) ~= nil
+
+describe("azure backend, offline", function()
+   if not available then
+      pending(MODULE .. " is not there yet")
+      return
+   end
+
+   local fake, savedHttp
+
+   local function load()
+      package.loaded[MODULE] = nil
+      return require(MODULE)
+   end
+
+   local function new(cfg, opts)
+      return load().new(cfg, opts or {})
+   end
+
+   before_each(function()
+      fake = newFake()
+      savedHttp = package.loaded["lcloud.core.http"]
+      package.loaded["lcloud.core.http"] = fake.module
+   end)
+
+   after_each(function()
+      package.loaded["lcloud.core.http"] = savedHttp
+      package.loaded[MODULE] = nil
+   end)
+
+   describe("Shared Key", function()
+      it("the checker matches azure-storage-blob", function()
+         local date = "Fri, 05 Dec 2025 12:00:00 GMT"
+         local base = "https://devstoreaccount1.blob.core.windows.net"
+         assert.are.equal(
+            "Z80W8dVcapiwoeM62CEGjXTCx1HRkYJ+lhpvzfXjLfo=",
+            sharedKey(DEV_ACCOUNT, DEV_KEY, "GET",
+                      base .. "/probe/dir/a%20b.txt",
+                      { ["x-ms-date"] = date, ["x-ms-version"] = "2021-12-02",
+                        ["x-ms-range"] = "bytes=0-4" }))
+         assert.are.equal(
+            "mYz5gzGz74AClg/NVDe1scZID2lemAiruQmanvqFNkw=",
+            sharedKey(DEV_ACCOUNT, DEV_KEY, "PUT", base .. "/probe/dir/x.txt",
+                      { ["x-ms-date"] = date, ["x-ms-version"] = "2021-12-02",
+                        ["x-ms-blob-type"] = "BlockBlob",
+                        ["Content-Type"] = "text/plain; charset=utf-8",
+                        ["Content-Length"] = "5" }))
+         assert.are.equal(
+            "ZTw3mZ4V8OzkxBva+/npOMCEcVcV6nXB+VF64xxehyQ=",
+            sharedKey(DEV_ACCOUNT, DEV_KEY, "GET", base .. "/probe?"
+                         .. "restype=container&comp=list&prefix=dir%2F"
+                         .. "&maxresults=2",
+                      { ["x-ms-date"] = date,
+                        ["x-ms-version"] = "2021-12-02" }))
+         local q = { sp = "r", st = "2025-12-05T12:00:00Z",
+                     se = "2025-12-05T13:00:00Z", spr = "https,http",
+                     sv = "2026-10-06", sr = "b" }
+         assert.are.equal("3LzGhQu8pfMMpnR2DZNymxYsy8RlIiC9Ff542JL84sI=",
+                          serviceSasSig(DEV_KEY, q,
+                                        "/blob/devstoreaccount1/probe/"
+                                           .. "dir/x.txt"))
+      end)
+
+      it("signs each request of a connection string", function()
+         local b = new({ connectionString = CS })
+         fake.route = function() return 200, { ["content-length"] = "1" } end
+         assert(b:head("cont", "dir/a.txt"))
+         local rec = fake.last()
+         assert.are.equal("HEAD", rec.method)
+         assert.are.equal(HOST .. "/cont/dir/a.txt", rec.url)
+         assert.is_string(hdr(rec.headers, "x-ms-version"))
+         assert.is_number(util.parseHttpDate(hdr(rec.headers, "x-ms-date")))
+         assertSigned(rec)
+      end)
+
+      it("takes accountName and accountKey", function()
+         local b = new({ accountName = ACCOUNT, accountKey = KEY })
+         fake.route = function() return 200, { ["content-length"] = "1" } end
+         assert(b:head("cont", "a.txt"))
+         assert.are.equal(HOST .. "/cont/a.txt", fake.last().url)
+         assertSigned(fake.last())
+      end)
+
+      it("encodes object names in the path", function()
+         local b = new({ connectionString = CS })
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "dir/a b+\xC3\xA4%.txt"))
+         local rec = fake.last()
+         assert.are.equal(HOST .. "/cont/dir/a%20b%2B%C3%A4%25.txt", rec.url)
+         assertSigned(rec)
+      end)
+
+      it("uses a path-style endpoint of an emulator", function()
+         local b = new({ connectionString =
+                            "DefaultEndpointsProtocol=http;AccountName="
+                            .. DEV_ACCOUNT .. ";AccountKey=" .. DEV_KEY
+                            .. ";BlobEndpoint=http://127.0.0.1:10000/"
+                            .. DEV_ACCOUNT .. ";" })
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "a.txt"))
+         local rec = fake.last()
+         assert.are.equal("http://127.0.0.1:10000/devstoreaccount1/cont/a.txt",
+                          rec.url)
+         assertSigned(rec, DEV_ACCOUNT, DEV_KEY)
+      end)
+
+      it("takes cfg.endpoint", function()
+         local b = new({ accountName = DEV_ACCOUNT, accountKey = DEV_KEY,
+                         endpoint = "http://127.0.0.1:10000/"
+                            .. DEV_ACCOUNT })
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "a.txt"))
+         assert.are.equal("http://127.0.0.1:10000/devstoreaccount1/cont/a.txt",
+                          fake.last().url)
+         assertSigned(fake.last(), DEV_ACCOUNT, DEV_KEY)
+      end)
+   end)
+
+   describe("operations", function()
+      local b
+      before_each(function()
+         b = new({ connectionString = CS })
+      end)
+
+      it("has the limits of block blobs", function()
+         assert.is_table(b.limits)
+         assert.are.equal(50000, b.limits.maxParts)
+         assert.is_true(b.limits.minPart >= 1)
+         assert.is_true(b.limits.maxPart <= 4000 * 1024 * 1024)
+         assert.is_true(b.limits.maxSinglePut <= 5000 * 1024 * 1024)
+      end)
+
+      it("makes its client with provider azure and the options",
+         function()
+            new({ connectionString = CS }, { timeout = 7, retries = 1 })
+            fake.route = function() return 200, {} end
+            assert.is_table(fake.opts)
+            assert.are.equal("azure", fake.opts.provider)
+            assert.are.equal(7, fake.opts.timeout)
+            assert.are.equal(1, fake.opts.retries)
+      end)
+
+      it("maps the headers of head", function()
+         fake.route = function()
+            return 200, { ["content-length"] = "5",
+                          ["last-modified"] = HTTP_DATE,
+                          ["etag"] = '"0x8DD1234"',
+                          ["content-type"] = "text/plain",
+                          ["x-ms-blob-type"] = "BlockBlob",
+                          ["x-ms-meta-purpose"] = "contract",
+                          ["x-ms-meta-camelcase"] = "Value" }
+         end
+         local st = assert(b:head("cont", "a.txt"))
+         assert.are.equal(5, st.size)
+         assert.are.equal(HTTP_TIME, st.modification)
+         assert.are.equal("0x8DD1234", st.etag)
+         assert.are.equal("text/plain", st.contentType)
+         assert.are.same({ purpose = "contract", camelcase = "Value" },
+                         st.metadata)
+         assert.is_true(fake.last().idempotent)
+      end)
+
+      it("puts a string as a block blob", function()
+         fake.route = function() return 201, { etag = '"0x1"' } end
+         local r = assert(b:put("cont", "a.txt", "hello",
+                                { contentType = "text/plain",
+                                  metadata = { purpose = "contract" } }))
+         assert.are.equal("0x1", r.etag)
+         local rec = fake.last()
+         assert.are.equal("PUT", rec.method)
+         assert.are.equal(HOST .. "/cont/a.txt", rec.url)
+         assert.are.equal("hello", rec.body)
+         assert.are.equal("BlockBlob", hdr(rec.headers, "x-ms-blob-type"))
+         assert.are.equal("text/plain", hdr(rec.headers, "Content-Type"))
+         assert.are.equal("contract", hdr(rec.headers, "x-ms-meta-purpose"))
+         assertSigned(rec)
+      end)
+
+      it("puts from a source, repeatable and with progress", function()
+         fake.route = function() return 201, { etag = '"0x2"' } end
+         local data = string.rep("0123456789", 1000)
+         local seen
+         assert(b:put("cont", "s.bin", stream.stringSource(data),
+                      { progress = function(done) seen = done end }))
+         local rec = fake.last()
+         assert.are.equal(data, rec.body)
+         assert.is_true(rec.idempotent)
+         assert.are.equal(#data, seen)
+         assertSigned(rec)
+      end)
+
+      it("puts an empty string", function()
+         fake.route = function() return 201, { etag = '"0x3"' } end
+         assert(b:put("cont", "empty", "", {}))
+         assertSigned(fake.last())
+      end)
+
+      it("gets a string, ranges and into a sink", function()
+         fake.route = function() return 200, {}, "ell" end
+         assert.are.equal("ell", b:get("cont", "g.txt"))
+         assert.is_true(fake.last().idempotent)
+         assert(b:get("cont", "g.txt", { range = { 1, 3 } }))
+         local rec = fake.last()
+         assert.are.equal("bytes=1-3", hdr(rec.headers, "x-ms-range")
+                             or hdr(rec.headers, "Range"))
+         assertSigned(rec)
+         assert(b:get("cont", "g.txt", { range = { 2 } }))
+         assert.are.equal("bytes=2-", hdr(fake.last().headers, "x-ms-range")
+                             or hdr(fake.last().headers, "Range"))
+         local sink, result = stream.collector()
+         assert.is_true(b:get("cont", "g.txt", { sink = sink }))
+         assert.are.equal("ell", result())
+      end)
+
+      it("deletes, a missing blob too", function()
+         fake.route = function() return 202, {} end
+         assert.is_true(b:delete("cont", "d.txt"))
+         local rec = fake.last()
+         assert.are.equal("DELETE", rec.method)
+         assert.is_true(rec.idempotent)
+         assertSigned(rec)
+         fake.route = function()
+            return 404, { ["x-ms-error-code"] = "BlobNotFound" },
+               errorXml("BlobNotFound")
+         end
+         assert.is_true(b:delete("cont", "d.txt"))
+      end)
+
+      it("lists with prefixes and pages", function()
+         local page = [[<?xml version="1.0" encoding="utf-8"?>
+<EnumerationResults ServiceEndpoint="https://acc.blob.core.windows.net/"
+ ContainerName="cont"><Prefix>p/</Prefix><Marker>m1</Marker>
+<MaxResults>2</MaxResults><Delimiter>/</Delimiter><Blobs>
+<Blob><Name>p/a</Name><Properties>
+<Last-Modified>Fri, 05 Dec 2025 12:00:00 GMT</Last-Modified>
+<Etag>0x8DD0001</Etag><Content-Length>3</Content-Length>
+<Content-Type>text/plain</Content-Type><BlobType>BlockBlob</BlobType>
+</Properties><OrMetadata /></Blob>
+<BlobPrefix><Name>p/d/</Name></BlobPrefix>
+</Blobs><NextMarker>m2</NextMarker></EnumerationResults>]]
+         fake.route = function() return 200, {}, page end
+         local r = assert(b:list("cont", "p/", { delimiter = "/",
+                                                 maxKeys = 2,
+                                                 token = "m1" }))
+         local rec = fake.last()
+         assert.are.equal("GET", rec.method)
+         local _, _, path, q = splitUrl(rec.url)
+         assert.are.equal("/cont", path)
+         assert.are.equal("container", q.restype)
+         assert.are.equal("list", q.comp)
+         assert.are.equal("p/", q.prefix)
+         assert.are.equal("/", q.delimiter)
+         assert.are.equal("2", q.maxresults)
+         assert.are.equal("m1", q.marker)
+         assertSigned(rec)
+         assert.are.equal(1, #r.items)
+         assert.are.same({ key = "p/a", size = 3, modification = HTTP_TIME,
+                           etag = "0x8DD0001" },
+                         { key = r.items[1].key, size = r.items[1].size,
+                           modification = r.items[1].modification,
+                           etag = r.items[1].etag })
+         assert.are.same({ "p/d/" }, r.prefixes)
+         assert.are.equal("m2", r.next)
+
+         fake.route = function()
+            return 200, {}, '<?xml version="1.0" encoding="utf-8"?>'
+               .. "<EnumerationResults><Blobs /><NextMarker />"
+               .. "</EnumerationResults>"
+         end
+         r = assert(b:list("cont", "none/", {}))
+         assert.are.same({}, r.items)
+         assert.are.same({}, r.prefixes)
+         assert.is_nil(r.next)
+         _, _, _, q = splitUrl(fake.last().url)
+         assert.is_nil(q.marker)
+         assert.is_nil(q.delimiter)
+      end)
+
+      it("copies on the server", function()
+         fake.route = function()
+            return 202, { ["x-ms-copy-status"] = "success",
+                          ["x-ms-copy-id"] = "id1" }
+         end
+         assert.is_true(b:copy("cont", "src dir/a.txt", "cont2", "b.txt"))
+         local rec = fake.last()
+         assert.are.equal("PUT", rec.method)
+         assert.are.equal(HOST .. "/cont2/b.txt", rec.url)
+         assert.are.equal(HOST .. "/cont/src%20dir/a.txt",
+                          hdr(rec.headers, "x-ms-copy-source"))
+         assertSigned(rec)
+      end)
+
+      it("waits for a pending copy", function()
+         local n = 0
+         fake.route = function(rec)
+            if rec.method == "PUT" then
+               return 202, { ["x-ms-copy-status"] = "pending",
+                             ["x-ms-copy-id"] = "id1" }
+            end
+            n = n + 1
+            return 200, { ["x-ms-copy-status"] = n < 2 and "pending"
+                             or "success",
+                          ["x-ms-copy-id"] = "id1",
+                          ["content-length"] = "3" }
+         end
+         assert.is_true(b:copy("cont", "a", "cont", "b"))
+         assert.are.equal(2, n)
+      end)
+
+      it("uploads blocks and commits them in the order of the parts",
+         function()
+            fake.route = function(rec)
+               if rec.url:find("comp=blocklist", 1, true) then
+                  return 201, { etag = '"0xC"' }
+               end
+               return 201, {}
+            end
+            local h = assert(b:mpCreate("cont", "mp.bin",
+                                        { contentType = "application/x-t",
+                                          metadata = { m = "v" } }))
+            assert.is_true(b:mpPart(h, 2, stream.stringSource("BB")))
+            assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+            local ids = {}
+            for _, r in ipairs(fake.requests) do
+               local _, _, _, q = splitUrl(r.url)
+               if q.comp == "block" then
+                  assert.are.equal("PUT", r.method)
+                  assert.is_string(q.blockid)
+                  assert.is_true(r.idempotent)
+                  assertSigned(r)
+                  ids[#ids + 1] = { id = q.blockid, body = r.body }
+               end
+            end
+            assert.are.equal(2, #ids)
+            assert.are.equal(#ids[1].id, #ids[2].id,
+                             "block ids of one blob need the same length")
+            assert.are_not.equal(ids[1].id, ids[2].id)
+            assert.are.equal("BB", ids[1].body)
+            assert.are.equal("A", ids[2].body)
+
+            local r = assert(b:mpComplete(h))
+            assert.are.equal("0xC", r.etag)
+            local rec = fake.last()
+            local _, _, path, q = splitUrl(rec.url)
+            assert.are.equal("PUT", rec.method)
+            assert.are.equal("/cont/mp.bin", path)
+            assert.are.equal("blocklist", q.comp)
+            assertSigned(rec)
+            local list = {}
+            for tag, id in rec.body:gmatch("<(%a+)>([^<]*)</%a+>") do
+               if tag == "Latest" or tag == "Uncommitted" then
+                  list[#list + 1] = id
+               end
+            end
+            assert.are.same({ ids[2].id, ids[1].id }, list,
+                            "the block list follows the part numbers")
+            assert.are.equal("application/x-t",
+                             hdr(rec.headers, "x-ms-blob-content-type"))
+            assert.are.equal("v", hdr(rec.headers, "x-ms-meta-m"))
+      end)
+
+      it("aborts a block upload", function()
+         fake.route = function(rec)
+            if rec.method == "HEAD" then
+               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+            end
+            return 201, {}
+         end
+         local h = assert(b:mpCreate("cont", "ab.bin", {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+         assert.is_true(b:mpAbort(h))
+         local h2 = assert(b:mpCreate("cont", "ab2.bin", {}))
+         assert.is_true(b:mpAbort(h2))
+      end)
+
+      it("leaves an existing blob alone on abort", function()
+         fake.route = function(rec)
+            if rec.method == "HEAD" then
+               return 200, { ["content-length"] = "3",
+                             ["last-modified"] = HTTP_DATE,
+                             etag = '"0x1"' }
+            end
+            return 201, {}
+         end
+         local h = assert(b:mpCreate("cont", "old.bin", {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+         assert.is_true(b:mpAbort(h))
+         for _, r in ipairs(fake.requests) do
+            assert.are_not.equal("DELETE", r.method)
+            assert.is_nil(r.url:find("comp=blocklist", 1, true))
+         end
+      end)
+
+      it("presigns with a service SAS", function()
+         local url = assert(b:presign("cont", "dir/p q.txt",
+                                      { expires = 600, method = "GET" }))
+         local scheme, host, path, q = splitUrl(url)
+         assert.are.equal("https://acc.blob.core.windows.net",
+                          scheme .. "://" .. host)
+         assert.are.equal("/cont/dir/p%20q.txt", path)
+         assert.are.equal("b", q.sr)
+         assert.are.equal("r", q.sp)
+         assert.is_string(q.sv)
+         local se = util.parseIsoDate(q.se)
+         assert.is_true(math.abs(se - (os.time() + 600)) < 120, q.se)
+         if q.sv >= "2020-12-06" then
+            assert.are.equal(serviceSasSig(KEY, q,
+                                           "/blob/acc/cont/dir/p q.txt"),
+                             q.sig)
+         end
+         assert.are.equal(0, #fake.requests, "presign is offline")
+
+         url = assert(b:presign("cont", "x.txt",
+                                { expires = 60, method = "PUT" }))
+         q = select(4, splitUrl(url))
+         assert.truthy(q.sp:find("[cw]"), q.sp)
+         assert.is_nil(q.sp:find("d"), "a PUT URL must not delete")
+      end)
+   end)
+
+   describe("SAS token", function()
+      local SAS = "sv=2021-12-02&ss=b&srt=sco&sp=rwdlac"
+         .. "&se=2099-01-01T00%3A00%3A00Z&sig=abc%2Bdef%3D"
+
+      it("sends no Authorization and appends the token", function()
+         for _, token in ipairs({ SAS, "?" .. SAS }) do
+            fake.requests = {}
+            local b = new({ accountName = ACCOUNT, sasToken = token })
+            fake.route = function() return 200, {}, "x" end
+            assert(b:get("cont", "a b.txt"))
+            local rec = fake.last()
+            assert.is_nil(hdr(rec.headers, "Authorization"))
+            local _, _, path, q, qs = splitUrl(rec.url)
+            assert.are.equal("/cont/a%20b.txt", path)
+            assert.are.equal("abc+def=", q.sig)
+            assert.is_nil(qs:find("??", 1, true))
+            assert.is_nil(qs:find("&&", 1, true))
+         end
+      end)
+
+      it("keeps its own query parameters next to the token", function()
+         local b = new({ accountName = ACCOUNT, sasToken = SAS })
+         fake.route = function()
+            return 200, {}, "<EnumerationResults><Blobs />"
+               .. "</EnumerationResults>"
+         end
+         assert(b:list("cont", "p/", {}))
+         local _, _, _, q = splitUrl(fake.last().url)
+         assert.are.equal("list", q.comp)
+         assert.are.equal("abc+def=", q.sig)
+      end)
+
+      it("takes the token from a connection string", function()
+         local b = new({ connectionString = "BlobEndpoint=https://acc.blob."
+                            .. "core.windows.net/;SharedAccessSignature="
+                            .. SAS })
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "a.txt"))
+         local rec = fake.last()
+         assert.is_nil(hdr(rec.headers, "Authorization"))
+         local _, host, path, q = splitUrl(rec.url)
+         assert.are.equal("acc.blob.core.windows.net", host)
+         assert.are.equal("/cont/a.txt", path)
+         assert.are.equal("abc+def=", q.sig)
+      end)
+
+      it("authorizes the source of a copy", function()
+         local b = new({ accountName = ACCOUNT, sasToken = SAS })
+         fake.route = function()
+            return 202, { ["x-ms-copy-status"] = "success" }
+         end
+         assert.is_true(b:copy("cont", "a.txt", "cont", "b.txt"))
+         local src = hdr(fake.last().headers, "x-ms-copy-source")
+         local _, _, path, q = splitUrl(src)
+         assert.are.equal("/cont/a.txt", path)
+         assert.are.equal("abc+def=", q.sig)
+      end)
+   end)
+
+   describe("service principal", function()
+      local SP = { tenantId = "tid", clientId = "cid",
+                   clientSecret = "s3cr3t+/=", accountName = ACCOUNT }
+
+      local function tokenRoute(expiresIn, tokens)
+         local n = 0
+         return function(rec)
+            if rec.url:find("/oauth2/", 1, true) then
+               n = n + 1
+               return 200, { ["content-type"] = "application/json" },
+                  '{"token_type":"Bearer","expires_in":' .. expiresIn
+                     .. ',"ext_expires_in":' .. expiresIn
+                     .. ',"access_token":"' .. tokens[n] .. '"}'
+            end
+            return 200, { ["content-length"] = "1" }, "x"
+         end
+      end
+
+      local function tokenRequests()
+         return fake.find("/oauth2/")
+      end
+
+      it("fetches a token once and sends it as Bearer", function()
+         local b = new(SP)
+         fake.route = tokenRoute(3599, { "tok1", "tok2" })
+         assert(b:head("cont", "a.txt"))
+         assert(b:get("cont", "a.txt"))
+         local tr = tokenRequests()
+         assert.are.equal(1, #tr)
+         local t = tr[1]
+         assert.are.equal("POST", t.method)
+         assert.are.equal(LOGIN .. "/tid/oauth2/v2.0/token", t.url)
+         assert.truthy(hdr(t.headers, "Content-Type")
+                          :find("application/x-www-form-urlencoded", 1,
+                                true))
+         local form = {}
+         for pair in t.body:gmatch("[^&]+") do
+            local k, v = pair:match("^([^=]*)=(.*)$")
+            form[k] = util.uriDecode(v:gsub("+", " "))
+         end
+         assert.are.equal("client_credentials", form.grant_type)
+         assert.are.equal("cid", form.client_id)
+         assert.are.equal("s3cr3t+/=", form.client_secret)
+         assert.are.equal("https://storage.azure.com/.default", form.scope)
+         local blobs = fake.blobRequests()
+         assert.are.equal(2, #blobs)
+         for _, r in ipairs(blobs) do
+            assert.are.equal("Bearer tok1", hdr(r.headers, "Authorization"))
+            assert.truthy(r.url:find(HOST, 1, true) == 1)
+            assert.truthy(hdr(r.headers, "x-ms-version") >= "2017-11-09")
+         end
+      end)
+
+      it("renews a token shortly before it expires", function()
+         local b = new(SP)
+         fake.route = tokenRoute(60, { "tok1", "tok2", "tok3" })
+         assert(b:head("cont", "a.txt"))
+         assert(b:head("cont", "a.txt"))
+         assert.are.equal(2, #tokenRequests())
+         local blobs = fake.blobRequests()
+         assert.are.equal("Bearer tok2",
+                          hdr(blobs[#blobs].headers, "Authorization"))
+      end)
+
+      it("takes cfg.authority", function()
+         local cfg = {}
+         for k, v in pairs(SP) do cfg[k] = v end
+         cfg.authority = "https://login.example.test/"
+         local b = new(cfg)
+         fake.route = tokenRoute(3599, { "tok1" })
+         assert(b:head("cont", "a.txt"))
+         assert.are.equal("https://login.example.test/tid/oauth2/v2.0/token",
+                          tokenRequests()[1].url)
+      end)
+
+      it("reports a refused token as Auth, without the secret", function()
+         local b = new(SP)
+         fake.route = function(rec)
+            if rec.url:find("/oauth2/", 1, true) then
+               return 401, { ["content-type"] = "application/json" },
+                  '{"error":"invalid_client","error_description":'
+                     .. '"AADSTS7000215: Invalid client secret provided:'
+                     .. ' s3cr3t+/="}'
+            end
+            return 200, {}, "x"
+         end
+         local r, msg, info = b:get("cont", "a.txt")
+         assertFailure("Auth", r, msg, info)
+         assert.is_nil(msg:find("s3cr3t", 1, true), msg)
+         assert.are.equal(0, #fake.blobRequests())
+      end)
+
+      it("reports a failed token request as Transport", function()
+         local b = new(SP)
+         fake.route = function()
+            return errors.fail("could not connect",
+                               { provider = "azure", kind = "Transport" })
+         end
+         assertFailure("Transport", b:head("cont", "a.txt"))
+      end)
+
+      it("cannot presign", function()
+         local b = new(SP)
+         fake.route = tokenRoute(3599, { "tok1" })
+         assertFailure("NotSupported",
+                       b:presign("cont", "a.txt", { expires = 60,
+                                                    method = "GET" }))
+      end)
+   end)
+
+   describe("environment", function()
+      local getenv = os.getenv
+      after_each(function() os.getenv = getenv end) -- luacheck: ignore
+
+      local function setEnv(vars)
+         os.getenv = function(name) return vars[name] end -- luacheck: ignore
+      end
+
+      it("reads the connection string", function()
+         setEnv({ AZURE_STORAGE_CONNECTION_STRING = CS })
+         local b = new(nil)
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "a.txt"))
+         assert.are.equal(HOST .. "/cont/a.txt", fake.last().url)
+         assertSigned(fake.last())
+      end)
+
+      it("says Auth without any credentials", function()
+         setEnv({})
+         local b, msg, info = new(nil)
+         assertFailure("Auth", b, msg, info)
+         assert.are.equal("NoCredentials", info.code)
+      end)
+
+      it("reads a service principal", function()
+         setEnv({ AZURE_TENANT_ID = "tid", AZURE_CLIENT_ID = "cid",
+                  AZURE_CLIENT_SECRET = "sec", AZURE_STORAGE_ACCOUNT = "acc" })
+         local b = new(nil)
+         fake.route = function(rec)
+            if rec.url:find("/oauth2/", 1, true) then
+               return 200, {}, '{"access_token":"tok","expires_in":3599}'
+            end
+            return 200, {}, "x"
+         end
+         assert(b:get("cont", "a.txt"))
+         assert.are.equal(LOGIN .. "/tid/oauth2/v2.0/token",
+                          fake.requests[1].url)
+         assert.are.equal("Bearer tok",
+                          hdr(fake.last().headers, "Authorization"))
+         assert.are.equal(HOST .. "/cont/a.txt", fake.last().url)
+      end)
+   end)
+
+   describe("failures", function()
+      local b
+      before_each(function()
+         b = new({ connectionString = CS })
+      end)
+
+      local cases = {
+         { 404, "BlobNotFound", "NotFound" },
+         { 404, "ContainerNotFound", "NotFound" },
+         { 403, "AuthenticationFailed", "Auth" },
+         { 403, "AuthorizationPermissionMismatch", "AccessDenied" },
+         { 403, "AuthorizationFailure", "AccessDenied" },
+         { 409, "BlobAlreadyExists", "Conflict" },
+         { 412, "ConditionNotMet", "Conflict" },
+         { 400, "InvalidHeaderValue", "Invalid" },
+         { 400, "InvalidQueryParameterValue", "Invalid" },
+         { 503, "ServerBusy", "Throttled" },
+         { 500, "InternalError", "Server" },
+         { 500, "OperationTimedOut", "Timeout" },
+      }
+
+      for _, c in ipairs(cases) do
+         local status, code, kind = c[1], c[2], c[3]
+         it("maps " .. status .. " " .. code .. " to " .. kind, function()
+            fake.route = function()
+               return status, { ["x-ms-error-code"] = code,
+                                ["x-ms-request-id"] = "req-42",
+                                ["content-type"] = "application/xml" },
+                  errorXml(code)
+            end
+            local r, msg, info = b:get("cont", "a.txt")
+            assertFailure(kind, r, msg, info)
+            assert.are.equal(status, info.status)
+            assert.are.equal(code, info.code)
+            assert.are.equal("req-42", info.requestId)
+         end)
+      end
+
+      it("takes the code from the XML without the header", function()
+         fake.route = function()
+            return 404, {}, errorXml("BlobNotFound")
+         end
+         local r, msg, info = b:get("cont", "a.txt")
+         assertFailure("NotFound", r, msg, info)
+         assert.are.equal("BlobNotFound", info.code)
+      end)
+
+      it("maps a HEAD without a body by its header", function()
+         fake.route = function()
+            return 404, { ["x-ms-error-code"] = "BlobNotFound",
+                          ["x-ms-request-id"] = "req-1" }
+         end
+         local r, msg, info = b:head("cont", "a.txt")
+         assertFailure("NotFound", r, msg, info)
+         assert.are.equal("BlobNotFound", info.code)
+         assert.are.equal("req-1", info.requestId)
+      end)
+
+      it("maps a status without any code", function()
+         fake.route = function() return 502, {}, "<html>bad gateway</html>" end
+         local r, msg, info = b:head("cont", "a.txt")
+         assertFailure("Server", r, msg, info)
+         assert.are.equal(502, info.status)
+      end)
+
+      it("does not give an error document to the sink", function()
+         fake.route = function()
+            return 404, { ["x-ms-error-code"] = "BlobNotFound" },
+               errorXml("BlobNotFound")
+         end
+         local wrote = false
+         assertFailure("NotFound",
+                       b:get("cont", "a.txt",
+                             { sink = function() wrote = true end }))
+         assert.is_false(wrote)
+      end)
+
+      it("passes failures of the transport on", function()
+         fake.route = function()
+            return errors.fail("could not resolve host",
+                               { provider = "azure", kind = "Transport",
+                                 code = "COULDNT_RESOLVE_HOST" })
+         end
+         assertFailure("Transport", b:get("cont", "a.txt"))
+      end)
+
+      it("aborts a put through progress", function()
+         fake.route = function() return 201, { etag = '"0x1"' } end
+         assertFailure("Aborted",
+                       b:put("cont", "a.txt",
+                             stream.stringSource(string.rep("x", 70000)),
+                             { progress = function() return false end }))
+      end)
+
+      it("masks the key in messages", function()
+         fake.route = function(rec)
+            return 403, { ["x-ms-error-code"] = "AuthenticationFailed" },
+               errorXml("AuthenticationFailed",
+                        "Server failed to authenticate the request. "
+                           .. "The MAC signature found in the HTTP request '"
+                           .. hdr(rec.headers, "Authorization")
+                           .. "' is not the same. Key " .. KEY)
+         end
+         local r, msg, info = b:get("cont", "a.txt")
+         assertFailure("Auth", r, msg, info)
+         assert.is_nil(msg:find(KEY, 1, true), msg)
+         local sig = hdr(fake.last().headers, "Authorization")
+            :match(":(.+)$")
+         assert.is_nil(msg:find(sig, 1, true), msg)
+      end)
+
+      it("masks a SAS token in messages", function()
+         local sb = new({ accountName = ACCOUNT,
+                          sasToken = "sv=2021-12-02&sp=r&sig=SECRETSIG" })
+         fake.route = function(rec)
+            return 403, { ["x-ms-error-code"] = "AuthenticationFailed" },
+               errorXml("AuthenticationFailed", "bad url " .. rec.url)
+         end
+         local r, msg, info = sb:get("cont", "a.txt")
+         assertFailure("Auth", r, msg, info)
+         assert.is_nil(msg:find("SECRETSIG", 1, true), msg)
+      end)
+   end)
+end)
+
+----------------------------------------------------------------------
+-- Azurite
+
+local AZURITE = util.var("LCLOUD_TEST_AZURITE")
+   or ("http://127.0.0.1:10000/" .. DEV_ACCOUNT)
+local CONTAINER = "lcloud-test"
+
+-- a signed request to Azurite without the backend: creates the
+-- container, so that the tests do not depend on what they test
+local function azuriteRequest(method, path, query, headers)
+   local client = realHttp.new({ provider = "azure", timeout = 2,
+                                 retries = 0 })
+   headers = headers or {}
+   headers["x-ms-date"] = util.httpDate()
+   headers["x-ms-version"] = "2021-12-02"
+   local qs = util.queryString(query)
+   local url = AZURITE .. path .. (qs ~= "" and ("?" .. qs) or "")
+   headers.Authorization = "SharedKey " .. DEV_ACCOUNT .. ":"
+      .. sharedKey(DEV_ACCOUNT, DEV_KEY, method, url, headers, 0)
+   local status, h, body = client:request({ method = method, url = url,
+                                            headers = headers })
+   client:close()
+   return status, h, body
+end
+
+local azuriteUp = false
+if available and AZURITE ~= "0" then
+   azuriteUp = azuriteRequest("PUT", "/" .. CONTAINER,
+                              { restype = "container" }) ~= nil
+end
+
+describe("azure backend against Azurite", function()
+   if not available then
+      pending(MODULE .. " is not there yet")
+      return
+   end
+   if not azuriteUp then
+      pending("Azurite does not answer at " .. AZURITE
+                 .. " (LCLOUD_TEST_AZURITE)")
+      return
+   end
+
+   local azure = require(MODULE)
+   local cs = "DefaultEndpointsProtocol=http;AccountName=" .. DEV_ACCOUNT
+      .. ";AccountKey=" .. DEV_KEY .. ";BlobEndpoint=" .. AZURITE .. ";"
+
+   require("spec.contract")({
+      name = "azure with Shared Key against Azurite",
+      provider = "azure",
+      bucket = CONTAINER,
+      new = function() return azure.new({ connectionString = cs }, {}) end,
+   })
+
+   require("spec.contract")({
+      name = "azure with a SAS token against Azurite",
+      provider = "azure",
+      bucket = CONTAINER,
+      new = function()
+         return azure.new({
+               connectionString = "BlobEndpoint=" .. AZURITE
+                  .. ";SharedAccessSignature="
+                  .. containerSas(DEV_ACCOUNT, DEV_KEY, CONTAINER,
+                                  "racwdl", 3600) }, {})
+      end,
+   })
+
+   describe("Azurite only", function()
+      local b, prefix
+      setup(function()
+         b = azure.new({ connectionString = cs }, {})
+         prefix = "lcloud_azure/" .. crypto.hex(crypto.random(6)) .. "/"
+      end)
+      teardown(function()
+         local r = b:list(CONTAINER, prefix, {})
+         for _, item in ipairs(r and r.items or {}) do
+            b:delete(CONTAINER, item.key)
+         end
+      end)
+
+      it("reports a wrong key as Auth", function()
+         local bad = azure.new({ connectionString = cs:gsub(
+                                    "AccountKey=[^;]+",
+                                    "AccountKey="
+                                       .. crypto.base64(("x"):rep(64))) },
+                               {})
+         local r, msg, info = bad:head(CONTAINER, prefix .. "x")
+         assert.is_nil(r)
+         assert.are.equal("azure", info.provider)
+         assert.are.equal(403, info.status, msg)
+         assert.truthy(info.kind == "Auth" or info.kind == "AccessDenied",
+                       info.kind)
+      end)
+
+      it("reports a missing container as NotFound", function()
+         local r, msg, info = b:list("lcloud-missing-"
+                                        .. crypto.hex(crypto.random(4)),
+                                     "", {})
+         assertFailure("NotFound", r, msg, info)
+         assert.are.equal("ContainerNotFound", info.code)
+      end)
+
+      it("uploads through a presigned PUT URL", function()
+         local url = assert(b:presign(CONTAINER, prefix .. "up.txt",
+                                      { expires = 600, method = "PUT" }))
+         local status = realHttp.request({
+               method = "PUT", url = url, body = "via url",
+               headers = { ["x-ms-blob-type"] = "BlockBlob" } })
+         assert.are.equal(201, status)
+         assert.are.equal("via url", b:get(CONTAINER, prefix .. "up.txt"))
+      end)
+
+      it("refuses an expired presigned URL", function()
+         assert(b:put(CONTAINER, prefix .. "old.txt", "x", {}))
+         local url = assert(b:presign(CONTAINER, prefix .. "old.txt",
+                                      { expires = 1, method = "GET" }))
+         util.sleep(2.5)
+         local status = realHttp.request({ url = url })
+         assert.are.equal(403, status)
+      end)
+
+      it("keeps names with spaces and non-ASCII characters", function()
+         local key = prefix .. "dir/a b+\xC3\xA4%.txt"
+         assert(b:put(CONTAINER, key, "name", {}))
+         assert.are.equal("name", b:get(CONTAINER, key))
+         local r = assert(b:list(CONTAINER, prefix .. "dir/", {}))
+         assert.are.equal(key, r.items[1].key)
+      end)
+   end)
+end)
