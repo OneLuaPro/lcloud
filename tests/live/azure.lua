@@ -629,7 +629,14 @@ end
 -- own that can only go once empty, so the deepest names go first
 if not args.keep then
    local b = CS and withKey() or (hasSp and withSp())
-   if b then
+   if b and b.deleteTree then
+      local ok, msg, inf = b:deleteTree(CONTAINER, PREFIX)
+      check("clean up below " .. PREFIX .. " with deleteTree", ok,
+            why(msg, inf))
+      local st = b:head(CONTAINER, PREFIX:sub(1, -2))
+      check("no folder " .. PREFIX:sub(1, -2) .. " is left",
+            not (st and st.directory))
+   elseif b then
       local keys, token = {}, nil
       repeat
          local r = b:list(CONTAINER, PREFIX, { token = token })

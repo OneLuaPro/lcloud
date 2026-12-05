@@ -678,6 +678,141 @@ describe("azure backend, offline", function()
       end)
    end)
 
+   describe("real folders of a hierarchical namespace", function()
+      local b
+      before_each(function()
+         b = new({ connectionString = CS })
+      end)
+
+      -- deleteTree marks a backend that knows real folders
+      local function knowsFolders()
+         if b.deleteTree then return true end
+         pending("the backend does not know real folders yet")
+         return false
+      end
+
+      local function blob(name, folder)
+         return "<Blob><Name>" .. name .. "</Name><Properties>"
+            .. "<Last-Modified>" .. HTTP_DATE .. "</Last-Modified>"
+            .. "<Etag>0x1</Etag><Content-Length>"
+            .. (folder and "0" or "3") .. "</Content-Length></Properties>"
+            .. (folder and "<Metadata><hdi_isfolder>true</hdi_isfolder>"
+                   .. "</Metadata>" or "<Metadata />") .. "</Blob>"
+      end
+
+      local function page(blobs, prefixes)
+         local parts = { '<?xml version="1.0" encoding="utf-8"?>',
+                         "<EnumerationResults><Blobs>" }
+         for _, x in ipairs(blobs) do parts[#parts + 1] = x end
+         for _, x in ipairs(prefixes or {}) do
+            parts[#parts + 1] = "<BlobPrefix><Name>" .. x
+               .. "</Name></BlobPrefix>"
+         end
+         parts[#parts + 1] = "</Blobs><NextMarker /></EnumerationResults>"
+         return table.concat(parts)
+      end
+
+      it("lists objects only", function()
+         if not knowsFolders() then return end
+         fake.route = function()
+            return 200, {}, page({ blob("t/a", true), blob("t/a/f.txt"),
+                                   blob("t/g.txt") })
+         end
+         local r = assert(b:list("cont", "t/", {}))
+         local keys = {}
+         for _, item in ipairs(r.items) do keys[#keys + 1] = item.key end
+         assert.are.same({ "t/a/f.txt", "t/g.txt" }, keys)
+         local q = select(4, splitUrl(fake.last().url))
+         assert.truthy(q.include and q.include:find("metadata", 1, true),
+                       "list needs include=metadata to see folders")
+         assertSigned(fake.last())
+
+         fake.route = function()
+            return 200, {}, page({ blob("t/a", true), blob("t/g.txt") },
+                                 { "t/a/" })
+         end
+         r = assert(b:list("cont", "t/", { delimiter = "/" }))
+         assert.are.equal(1, #r.items)
+         assert.are.equal("t/g.txt", r.items[1].key)
+         assert.are.same({ "t/a/" }, r.prefixes)
+      end)
+
+      it("says directory in head of a folder", function()
+         if not knowsFolders() then return end
+         fake.route = function()
+            return 200, { ["content-length"] = "0",
+                          ["last-modified"] = HTTP_DATE, etag = '"0x1"',
+                          ["x-ms-meta-hdi_isfolder"] = "true" }
+         end
+         local st = assert(b:head("cont", "t/a"))
+         assert.is_true(st.directory)
+         fake.route = function()
+            return 200, { ["content-length"] = "3",
+                          ["last-modified"] = HTTP_DATE, etag = '"0x1"' }
+         end
+         st = assert(b:head("cont", "t/g.txt"))
+         assert.is_falsy(st.directory)
+      end)
+
+      it("deletes a tree, children before parents", function()
+         if not knowsFolders() then return end
+         fake.route = function(rec)
+            if rec.method == "GET" then
+               return 200, {}, page({ blob("t/a", true),
+                                      blob("t/a/b", true),
+                                      blob("t/a/b/f.txt"),
+                                      blob("t/a/g.txt"),
+                                      blob("t/a-x.txt") })
+            elseif rec.method == "HEAD" then
+               return 200, { ["content-length"] = "0",
+                             ["x-ms-meta-hdi_isfolder"] = "true" }
+            end
+            return 202, {}
+         end
+         assert.is_true(b:deleteTree("cont", "t/"))
+         local deleted = {}
+         for _, r in ipairs(fake.requests) do
+            if r.method == "DELETE" then
+               assertSigned(r)
+               local _, _, path = splitUrl(r.url)
+               deleted[#deleted + 1] = path:gsub("^/cont/", "")
+            end
+         end
+         local pos = {}
+         for i, name in ipairs(deleted) do pos[name] = i end
+         for _, name in ipairs({ "t/a/b/f.txt", "t/a/g.txt", "t/a-x.txt",
+                                 "t/a/b", "t/a" }) do
+            assert.is_number(pos[name], name .. " was not deleted")
+         end
+         assert.is_true(pos["t/a/b/f.txt"] < pos["t/a/b"])
+         assert.is_true(pos["t/a/b"] < pos["t/a"])
+         assert.is_true(pos["t/a/g.txt"] < pos["t/a"])
+         assert.are.equal("t", deleted[#deleted],
+                          "the folder of the prefix goes last")
+      end)
+
+      it("stops a tree at a failure", function()
+         if not knowsFolders() then return end
+         fake.route = function(rec)
+            if rec.method == "GET" then
+               return 200, {}, page({ blob("t/a", true) })
+            elseif rec.method == "DELETE" then
+               return 409, { ["x-ms-error-code"] = "DirectoryIsNotEmpty" },
+                  errorXml("DirectoryIsNotEmpty")
+            end
+            return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+         end
+         local r, msg, info = b:deleteTree("cont", "t/")
+         assertFailure("Conflict", r, msg, info)
+         assert.are.equal("DirectoryIsNotEmpty", info.code)
+      end)
+
+      it("wants a prefix ending in a slash", function()
+         if not knowsFolders() then return end
+         assert.has_error(function() b:deleteTree("cont", "t") end)
+      end)
+   end)
+
    describe("SAS token", function()
       local SAS = "sv=2021-12-02&ss=b&srt=sco&sp=rwdlac"
          .. "&se=2099-01-01T00%3A00%3A00Z&sig=abc%2Bdef%3D"
