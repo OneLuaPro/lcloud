@@ -127,7 +127,7 @@ function M.fromCurl(err, provider)
                         retryable = k[2], code = name })
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- masking of secrets
 
 --- A masker hides secrets in messages.

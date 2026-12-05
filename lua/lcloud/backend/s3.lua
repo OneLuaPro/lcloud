@@ -89,6 +89,9 @@ local kindOfCode = {
    InternalError = "Server",
    RequestTimeout = "Timeout",
 }
+--- S3 error codes and their `kind`; any other code goes by the HTTP
+-- status (`errors.kindOfStatus`).
+-- @table kindOfCode
 M.kindOfCode = kindOfCode
 
 --- What sets AWS S3 apart from a service with the S3 API.
@@ -107,7 +110,7 @@ M.flavor = {
    requestIdHeaders = { "x-amz-request-id" },
 }
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- Signature Version 4
 
 local function trim(s)
@@ -204,7 +207,7 @@ function M.presignUrl(cred, method, base, host, path, expires, amzDate)
    return base .. path .. "?" .. qs .. "&X-Amz-Signature=" .. sig
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- configuration
 
 -- cfg from the environment, as the luasql checks set it
@@ -248,7 +251,7 @@ local function parseEndpoint(who, endpoint)
    return scheme, authority, (path:gsub("/+$", ""))
 end
 
-----------------------------------------------------------------------
+-- -------------------------------------------------------------------
 -- backend
 
 local Backend = {}
@@ -485,6 +488,14 @@ local function checkSource(self, src)
    end
 end
 
+--- The backend object, made by `new`.
+--
+-- It has the methods of the backend interface in `doc/design.md` and
+-- the table `limits`. Each method returns its result, or
+-- `nil, errmsg, info` on a failure of the service; wrong arguments
+-- raise an error.
+-- @type Backend
+
 --- Attributes of an object.
 -- @string bucket
 -- @string key
@@ -517,8 +528,8 @@ end
 --- Read an object or a range of it.
 -- @string bucket
 -- @string key
--- @tab[opt] o `sink`, `range = {first, last}` (`last` optional),
--- `progress`
+-- @tab[opt] o `sink`, `range = {first, last}` (bytes from 0, `last`
+-- included and optional), `progress`
 -- @treturn ?string|bool the content without a sink, else `true`
 -- @treturn ?string message
 -- @treturn ?tab info
@@ -550,7 +561,8 @@ end
 -- @string bucket
 -- @string key
 -- @param src a string or a source
--- @tab[opt] o `contentType`, `metadata`, `progress`
+-- @tab[opt] o `contentType` (default `application/octet-stream`),
+-- `metadata` (`{name = value}`, sent as `x-amz-meta-*`), `progress`
 -- @treturn ?tab `{etag}`
 -- @treturn ?string message
 -- @treturn ?tab info
@@ -568,7 +580,8 @@ function Backend:put(bucket, key, src, o)
    return { etag = unquote(h["etag"]) }
 end
 
---- Remove an object; a missing object is no failure.
+--- Remove an object; a missing object is no failure, a missing
+-- bucket is.
 -- @string bucket
 -- @string key
 -- @treturn ?bool `true`
@@ -597,8 +610,11 @@ end
 --- One page of a listing.
 -- @string bucket
 -- @string[opt] prefix
--- @tab[opt] o `delimiter`, `maxKeys` (at most 1000), `token`
--- @treturn ?tab `{items, prefixes, next}`
+-- @tab[opt] o `delimiter`, `maxKeys` (S3 returns at most 1000),
+-- `token` (the `next` of the page before)
+-- @treturn ?tab `{items, prefixes, next}`; `items[i]` is `{key, size,
+-- modification, etag}`, `prefixes[i]` a string, `next` the token of
+-- the next page or `nil`
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:list(bucket, prefix, o)
@@ -781,9 +797,9 @@ end
 --- A presigned URL for one object.
 -- @string bucket
 -- @string key
--- @tab[opt] o `expires` (seconds, default 3600, at most 7 days),
--- `method` (`"GET"` or `"PUT"`)
--- @treturn string the URL
+-- @tab[opt] o `expires` (seconds, default 3600, at most 7 days; more
+-- raises an error), `method` (`"GET"` or `"PUT"`)
+-- @treturn string the URL; no request is sent
 function Backend:presign(bucket, key, o)
    checkBucket(self, bucket)
    checkKey(self, key)

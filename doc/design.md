@@ -23,8 +23,9 @@ only through the core.
   functions of "Backend interface", nothing more.
 
 Dependencies: only modules of OneLuaPro (Lua-cURLv3, lua-openssl, luv,
-optionally lua-cjson). No C parts unless a measurement shows a
-bottleneck.
+optionally lua-cjson). luv gives the clock and sleeps below a second;
+without it, `util` falls back to LuaSocket or to whole seconds. No C
+parts unless a measurement shows a bottleneck.
 
 ## Files and ownership
 
@@ -48,10 +49,14 @@ someone else tells the architect.
 | `spec/backend_<provider>_spec.lua` | offline tests of a backend | test-\<provider\> |
 | `spec/support/fake<Provider>.lua` | fake of a provider behind `core.http`, for offline tests | test-\<provider\> |
 | `tests/live/<provider>.lua` | live tests against real accounts | test-\<provider\> |
-| `config.ld`, LDoc pages in `doc/` | LDoc | doc thread at the end |
+| `config.ld`, `README.md`, this document | LDoc configuration and user documentation | doc thread at the end |
 
 Code is commented in US English, documented with LDoc and passes
-luacheck without warnings (`.luacheckrc`, 80 columns).
+luacheck without warnings (`.luacheckrc`, 80 columns). `ldoc .` in the
+repository root builds the reference into `doc/ldoc/` (not committed)
+and must run without warnings. Section rules in code are plain
+comments (`-- ----...`), since LDoc reads a line of dashes as the start
+of a doc comment.
 
 ## Shared core
 
@@ -85,8 +90,9 @@ failure is retryable (a `Throttled`, `Server`, `Timeout` or `Transport`
 failure, or status 408, 429, 500, 502, 503, 504), no bytes went to the
 `sink` yet and the source, if any, can `rewind()`. There are up to
 `retries` repeats (default 3). The wait doubles from 0.5 s with some
-randomness, up to 30 s; `Retry-After` wins. A timeout means no progress
-for `timeout` seconds (default 60), not a limit on the whole transfer.
+randomness, up to 30 s; `Retry-After` wins, also capped at 30 s. A
+timeout means no progress for `timeout` seconds (default 60), not a
+limit on the whole transfer; the same value limits connecting.
 
 ### Sources and sinks
 
@@ -95,15 +101,19 @@ string, `nil` at the end, or `nil, errmsg` on a local failure.
 `stream.fileSource(path, offset, size, alg)` and
 `stream.stringSource(s, alg)` come with the core; with `alg` (e.g.
 `"sha256"`, `"md5"`) they keep a digest, available from `digest()`
-after the last byte. A sink is a function `sink(chunk)` that returns
-nothing to go on, or `nil, errmsg[, info]` to stop. `stream.collector`
-and `stream.fileSink` come with the core.
+after the last byte. A file source also has `close()`. A sink is a
+function `sink(chunk)` that returns nothing to go on, or
+`nil, errmsg[, info]` to stop. `stream.collector(limit)` and
+`stream.fileSink(path)` come with the core, plus `stream.fileSize` and
+`stream.localFailure` for failures of local files.
 
 ### Progress and abort
 
 `stream.progress(fn, total)` adds up the bytes of all parts of a
 transfer sequence and calls the user's function at most every 100 ms,
-plus once for the last byte. `false` from the user's function aborts;
+plus once for the last byte. `tracker:part(base)` gives the progress
+function of one transfer, `tracker:at(done)` reports a position after
+a part. `false` from the user's function aborts;
 the result is `nil, "aborted", {kind = "Aborted"}`. The API also
 removes an unfinished multipart upload.
 
@@ -115,10 +125,11 @@ document), `xml.escape`, `xml.node` and `xml.write`. No DTD, no CDATA,
 attributes are skipped.
 
 `crypto.sha256`, `sha256Hex`, `hmac`, `md5`, `base64`, `unbase64`,
-`hex`, `newDigest`, `random`; `util.uriEncode(s, keepSlash)`,
-`util.queryString(t)`, `util.amzDate()`, `util.httpDate()`,
-`util.isoDate()`, `util.parseHttpDate`, `util.parseIsoDate`,
-`util.timegm`, `util.var`. SHA-256 with LibreSSL is slow (about
+`hex`, `unhex`, `newDigest`, `random`; `util.uriEncode(s, keepSlash)`,
+`util.uriDecode`, `util.queryString(t)`, `util.amzDate()`,
+`util.httpDate()`, `util.isoDate()`, `util.parseHttpDate`,
+`util.parseIsoDate`, `util.timegm`, `util.var`, `util.now`,
+`util.sleep`, `util.copy`. SHA-256 with LibreSSL is slow (about
 200 MB/s), so S3 signs large uploads with `UNSIGNED-PAYLOAD`.
 
 ## Backend interface
@@ -134,7 +145,7 @@ Wrong arguments raise `error()`. For Azure, `bucket` is the container;
 |---|---|---|
 | `new(cfg, opts)` | `cfg` from `fs:auth`, `opts` with `proxy`, `timeout`, `retries` | backend object |
 | `head(bucket, key)` | | `{size, modification, etag, contentType, metadata}`; `directory = true` for a real folder (see below) |
-| `get(bucket, key, o)` | `o.sink`, `o.range = {first, last}` (`last` optional: to the end), `o.progress` | without `sink` the content as a string, else `true` |
+| `get(bucket, key, o)` | `o.sink`, `o.range = {first, last}` (bytes from 0, `last` included; optional: to the end), `o.progress` | without `sink` the content as a string, else `true` |
 | `put(bucket, key, src, o)` | `src` string or source; `o.contentType`, `o.metadata`, `o.progress` | `{etag}` |
 | `delete(bucket, key)` | | `true`, also when the object was missing |
 | `list(bucket, prefix, o)` | `o.delimiter`, `o.maxKeys`, `o.token` | `{items, prefixes, next}`; `items[i] = {key, size, modification, etag}`; `prefixes[i]` is a string ending in the delimiter; `next` is the token of the next page or `nil` |
@@ -143,8 +154,8 @@ Wrong arguments raise `error()`. For Azure, `bucket` is the container;
 | `mpPart(h, n, src, progress)` | part `n` from 1, a source of fixed size, a progress function or `nil` | `true` |
 | `mpComplete(h)` | | `{etag}` |
 | `mpAbort(h)` | | `true`, only once nothing is left open (Azure: see below) |
-| `presign(bucket, key, o)` | `o.expires` (seconds), `o.method` (`GET` or `PUT`) | URL |
-| `deleteTree(bucket, prefix)` (optional) | `prefix` ends in `/` | `true` once everything below `prefix` is gone, real folders included |
+| `presign(bucket, key, o)` | `o.expires` (seconds), `o.method` (`GET` or `PUT`) | URL; no request is sent |
+| `deleteTree(bucket, prefix)` (optional) | `prefix` ends in `/`, or `""` for the whole bucket | `true` once everything below `prefix` is gone, real folders included |
 
 Plus the table `limits` with `minPart`, `maxPart`, `maxParts`,
 `maxSinglePut` (bytes). The API chooses between `put` and the `mp*`
@@ -183,6 +194,14 @@ object-store view (decided 2026-12-05):
   (`a/b` for `a/b/`). `fs:rm` with `recursive = true` uses it; without it, the
   API deletes the listed objects in descending key order (children
   first) and then the object itself.
+
+**Presigned URLs.** S3 and GCS sign the URL with the key and accept
+at most 7 days (`s3.maxExpires`); more raises `error()`. Azure makes a
+service SAS with an account key (permission `r` for `GET`, `cw` for
+`PUT`); with a SAS token it returns the URL with that token as it is,
+which ignores `expires` and `method`; with a service principal it
+returns `NotSupported`. A `PUT` to an Azure URL must send
+`x-ms-blob-type: BlockBlob`.
 
 Azure cannot delete single uncommitted blocks. Its `mpAbort` removes
 them when no blob exists under the key (by committing an empty block
@@ -235,7 +254,7 @@ environment variables as the luasql checks.
 | Provider | Fields of `cfg` | Without `cfg`, from the environment |
 |---|---|---|
 | `s3` | `keyId`, `secret`, `sessionToken`, `region`, `endpoint`, `urlStyle` (`"vhost"` or `"path"`) | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL` |
-| `azure` with key | `connectionString`, or `accountName` + `accountKey` | `AZURE_STORAGE_CONNECTION_STRING` |
+| `azure` with key | `connectionString` (with `AccountKey` or `SharedAccessSignature`), or `accountName` + `accountKey` | `AZURE_STORAGE_CONNECTION_STRING` |
 | `azure` with SAS | `accountName` + `sasToken` | |
 | `azure` with service principal | `tenantId`, `clientId`, `clientSecret`, `accountName` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_ACCOUNT` |
 | `gcs` | `keyId`, `secret` (HMAC key), `endpoint`, `urlStyle` | `GCS_HMAC_ACCESS_ID`, `GCS_HMAC_SECRET` |
@@ -244,6 +263,10 @@ Optional fields and fallbacks beyond this table (accepted 2026-12-05):
 
 - `s3`: `AWS_DEFAULT_REGION` when `AWS_REGION` is unset, and
   `AWS_ENDPOINT_URL_S3` before `AWS_ENDPOINT_URL`, as the AWS SDKs do.
+  `region` defaults to `"us-east-1"`. `urlStyle` defaults to `"vhost"`
+  on AWS and to `"path"` with an `endpoint`; a bucket with a dot in its
+  name uses path style on HTTPS, since its host name would not match
+  the certificate.
 - `gcs`: `endpoint` (default `https://storage.googleapis.com`, e.g.
   for an emulator) and `urlStyle` (default `"path"`). Other fields
   raise `error()`. The backend derives from `s3.lua` through
@@ -252,13 +275,35 @@ Optional fields and fallbacks beyond this table (accepted 2026-12-05):
 - `azure`: `endpoint` (the blob endpoint URL, also in path style as
   with Azurite; needed for sovereign clouds and emulators) and
   `authority` (the Azure AD host, default
-  `https://login.microsoftonline.com`).
+  `https://login.microsoftonline.com`). From the environment,
+  `AZURE_STORAGE_CONNECTION_STRING` wins over the four variables of
+  the service principal.
 
 `cfg` of the wrong type or with wrong fields raises `error()`. When
 `cfg` is missing and the environment holds no credentials, `new`
 returns `nil, errmsg, {kind = "Auth", code = "NoCredentials"}`, and
 `fs:auth` passes that on: a missing variable is a matter of the
 machine, not a bug in the script.
+
+### Google Cloud Storage
+
+GCS is the S3 backend with the flavor of `lcloud.backend.gcs` against
+the XML API (`https://storage.googleapis.com`, region `"auto"`, path
+style), signed with an HMAC key. What differs from S3:
+
+- `info.provider` is `"gcs"`, also for transport failures; GCS's own
+  error codes (`InvalidSecurity`, `RateLimitExceeded`, ...) map to a
+  `kind`, the rest as for S3.
+- Metadata comes back as `x-goog-meta-*`; the request id is in
+  `x-guploader-uploadid`.
+- Deleting a missing object answers 404 `NoSuchKey`; `delete` returns
+  `true` as for S3.
+- An expired presigned URL is refused with 400 `ExpiredToken` (S3:
+  403).
+- The limits of S3 are kept, although GCS takes larger single uploads.
+  GCS keeps the parts of an unfinished multipart upload without a time
+  limit and bills them; the API aborts a failed upload, and the live
+  tests check that none is left open.
 
 The service principal is part of version 1 (decided 2026-12-05). The
 probes showed that the Azure AD token takes a single request in Lua.
@@ -270,8 +315,10 @@ The backend renews it shortly before it expires. With a token,
 ```lua
 local lcloud = require "lcloud"
 local fs = lcloud.new({ proxy = nil, timeout = 60, retries = 3,
-                        chunkSize = 8 * 1024 * 1024 })
-fs:auth("s3", cfg)                 -- or fs:auth("s3") for the environment
+                        chunkSize = 8 * 1024 * 1024,
+                        maxReadBytes = 100 * 1024 * 1024 })
+fs:auth("s3", cfg)                 --> true; or fs:auth("s3") for the
+                                   --    environment
 
 fs:exists(uri)                     --> boolean
 fs:stat(uri)                       --> {size, modification, mode, etag,
@@ -283,20 +330,30 @@ fs:upload(localPath, uri, opts)    --> true; opts: contentType, metadata,
                                    --    progress, chunkSize
 fs:download(uri, localPath, opts)  --> true; opts: progress
 fs:read(uri, opts)                 --> string; opts: offset, length,
-                                   --    maxBytes (100 MiB), progress
+                                   --    maxBytes (maxReadBytes), progress
 fs:write(uri, data, opts)          --> true; opts as for upload
 fs:copy(src, dst, opts)            --> true; on the server within one
-                                   --    provider, else through a temp file
-fs:rm(uri, {recursive = false})    --> true
+                                   --    provider, else through a temp
+                                   --    file; opts: progress
+fs:rm(uri, {recursive = false})    --> true; a URI ending in "/" needs
+                                   --    recursive = true
 fs:presign(uri, {expires = 3600, method = "GET"}) --> URL
 fs:path(uri)                       --> CloudPath
 
 local file = fs:path("s3://bucket/export/") / "data" / "a.zip"
+file:scheme() file:bucket() file:key() file:join("a", "b")
 file:name() file:stem() file:suffix() file:parent() file:uri()
 file:exists() file:stat() file:ls() file:glob("*.csv") file:read()
 file:write(data) file:uploadFrom(p) file:downloadTo(p) file:copyTo(o)
 file:rm() file:presign()
 ```
+
+Every method that talks to a provider returns `nil, errmsg, info` on a
+failure, as in "Error model". A URI ending in `/`, or naming only the
+bucket, is a "directory": `fs:write`, `download` and `presign` raise
+`error()` for it, `fs:upload` and `fs:copy` append the
+file name. The CloudPath methods that call `fs` return what `fs`
+returns.
 
 Several accounts of one provider use several `fs` objects. `fs:open()`
 is postponed until there is a concrete use.
@@ -353,7 +410,9 @@ require("spec.contract")({
 - Parallel parts come after version 1, through curl's multi interface
   in the core, without Lanes.
 - This document lives in the repository as `doc/design.md`.
-- Proxy: not tested yet; test-aws tests it once a proxy is at hand.
+- Proxy: not tested against a real proxy, since none is at hand. The
+  live scripts of S3 and GCS have a scenario `proxy` for
+  `LCLOUD_TEST_PROXY`.
 - GCS (decided 2026-12-05): the HMAC key comes from
   `GCS_HMAC_ACCESS_ID` and `GCS_HMAC_SECRET`; the live tests use
   `GCS_TEST_URL` (`gs://bucket/object`), as `AWS_TEST_S3_URL` for S3.
@@ -364,8 +423,37 @@ require("spec.contract")({
 ```
 busted
 luacheck lua spec tests
+ldoc .
 ```
 
 `spec/core_http_spec.lua` starts a small local HTTP server
 (`spec/support/server.lua`) with the same Lua interpreter; it needs
-luv.
+luv. Without further variables, `busted` runs offline only: the
+backends talk to fakes of `core.http` (`spec/support/fake*.lua`).
+
+Emulators and real accounts are used only when variables ask for
+them. Credentials come from the environment only, under the names of
+the luasql checks:
+
+| Variable | Used by |
+|---|---|
+| `LCLOUD_TEST_MOTO` | URL of moto (e.g. `http://127.0.0.1:5000`): contract of S3 against moto |
+| `LCLOUD_TEST_AZURITE` | blob endpoint of Azurite (default `http://127.0.0.1:10000/devstoreaccount1`); `0` skips Azurite |
+| `LCLOUD_TEST_LIVE` | `1`: contract against the real accounts below |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL` | S3 key and region |
+| `AWS_TEST_S3_URL` | `s3://bucket/object`: the bucket takes test objects, the object is only read; `AWS_TEST_S3_BUCKET` names the bucket instead |
+| `AZURE_STORAGE_CONNECTION_STRING` | Azure account key (or SAS) |
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_ACCOUNT` | Azure service principal |
+| `AZURE_TEST_CONTAINER`, `AZURE_TEST_BLOB` | the container (default `duckdbtest`) and an existing blob in it, only read |
+| `GCS_HMAC_ACCESS_ID`, `GCS_HMAC_SECRET` | GCS HMAC key |
+| `GCS_TEST_URL` | `gs://bucket/object`, as `AWS_TEST_S3_URL` |
+| `LCLOUD_TEST_PROXY` | a proxy URL for the scenario `proxy` of the live scripts |
+| `CURL_CA_INFO`, `CURL_CA_BUNDLE` | the CA bundle, when curl needs one |
+
+The live scripts `tests/live/s3.lua`, `azure.lua` and `gcs.lua` run
+scenario by scenario (`--scenario <name>`, `--size-mb <n>` for a large
+file) from the repository root, e.g.
+`lua tests/live/s3.lua --scenario basic`. They need argparse, keep
+their objects below `lcloud_live/<random>/` and remove them at the
+end. The header of each script lists its scenarios and what they
+move.
