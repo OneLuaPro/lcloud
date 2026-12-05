@@ -1,0 +1,10 @@
+return {
+   _all = {
+      lpath = "lua/?.lua;lua/?/init.lua;./?.lua",
+   },
+   default = {
+      ROOT = { "spec" },
+      pattern = "_spec",
+      output = "TAP",
+   },
+}

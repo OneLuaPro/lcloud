@@ -1,0 +1,253 @@
+--- A backend that keeps objects in memory, for the tests of the API
+-- and of the contract itself. It follows the backend interface of
+-- `doc/design.md` without any network.
+--
+-- cfg fields: `provider` (default `"memory"`), `buckets` (list of
+-- bucket names), `limits` (overrides), `presign` (true: return a fake
+-- URL instead of `NotSupported`), `store` (share objects between
+-- instances).
+-- @module spec.support.memory
+
+local crypto = require "lcloud.core.crypto"
+local errors = require "lcloud.core.errors"
+
+local M = {}
+
+local Backend = {}
+Backend.__index = Backend
+
+function M.new(cfg)
+   cfg = cfg or {}
+   local b = setmetatable({}, Backend)
+   b.provider = cfg.provider or "memory"
+   b.store = cfg.store or { buckets = {} }
+   for _, name in ipairs(cfg.buckets or { "bucket" }) do
+      b.store.buckets[name] = b.store.buckets[name] or {}
+   end
+   b.limits = {
+      minPart = 4, maxPart = 1024 * 1024, maxParts = 10000,
+      maxSinglePut = 1024 * 1024,
+   }
+   for k, v in pairs(cfg.limits or {}) do b.limits[k] = v end
+   b.presignable = cfg.presign
+   b.calls = {}
+   return b
+end
+
+function Backend:fail(kind, code, msg, status)
+   return errors.fail(msg or code, { provider = self.provider, kind = kind,
+                                     code = code, status = status })
+end
+
+function Backend:bucketOf(bucket)
+   local objects = self.store.buckets[bucket]
+   if not objects then
+      return self:fail("NotFound", "NoSuchBucket",
+                       "bucket not found: " .. bucket, 404)
+   end
+   return objects
+end
+
+local function readAll(src, progress)
+   if type(src) == "string" then
+      if progress and progress(#src, #src) == false then return nil end
+      return src
+   end
+   local chunks, done = {}, 0
+   while true do
+      local s, err = src.read(65536)
+      if err then error(err) end
+      if not s then break end
+      chunks[#chunks + 1] = s
+      done = done + #s
+      if progress and progress(done, src.size) == false then return nil end
+   end
+   return table.concat(chunks)
+end
+
+local function lowerKeys(t)
+   local out = {}
+   for k, v in pairs(t or {}) do out[k:lower()] = v end
+   return out
+end
+
+function Backend:record(name)
+   self.calls[#self.calls + 1] = name
+end
+
+function Backend:head(bucket, key)
+   self:record("head")
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   local o = objects[key]
+   if not o then
+      return self:fail("NotFound", "NoSuchKey", "not found: " .. key, 404)
+   end
+   return { size = #o.data, modification = o.modification, etag = o.etag,
+            contentType = o.contentType, metadata = lowerKeys(o.metadata) }
+end
+
+function Backend:get(bucket, key, o)
+   self:record("get")
+   o = o or {}
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   local obj = objects[key]
+   if not obj then
+      return self:fail("NotFound", "NoSuchKey", "not found: " .. key, 404)
+   end
+   local data = obj.data
+   if o.range then
+      local first, last = o.range[1], o.range[2] or (#data - 1)
+      if first >= #data then
+         return self:fail("Invalid", "InvalidRange", "invalid range", 416)
+      end
+      data = data:sub(first + 1, last + 1)
+   end
+   if o.progress and o.progress(#data, #data) == false then
+      return errors.aborted(self.provider)
+   end
+   if not o.sink then return data end
+   local ok, smsg, sinfo = o.sink(data)
+   if ok == nil and smsg ~= nil then return nil, smsg, sinfo end
+   return true
+end
+
+function Backend:store1(bucket, key, data, o)
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   local etag = crypto.hex(crypto.md5(data))
+   objects[key] = { data = data, etag = etag, modification = os.time(),
+                    contentType = o.contentType
+                       or "application/octet-stream",
+                    metadata = o.metadata or {} }
+   return { etag = etag }
+end
+
+function Backend:put(bucket, key, src, o)
+   self:record("put")
+   o = o or {}
+   local data = readAll(src, o.progress)
+   if not data then return errors.aborted(self.provider) end
+   return self:store1(bucket, key, data, o)
+end
+
+function Backend:delete(bucket, key)
+   self:record("delete")
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   objects[key] = nil
+   return true
+end
+
+function Backend:list(bucket, prefix, o)
+   self:record("list")
+   o = o or {}
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   prefix = prefix or ""
+   local keys = {}
+   for k in pairs(objects) do
+      if k:sub(1, #prefix) == prefix then keys[#keys + 1] = k end
+   end
+   table.sort(keys)
+   -- entries in order: items and common prefixes
+   local entries, seen = {}, {}
+   for _, k in ipairs(keys) do
+      local rest = k:sub(#prefix + 1)
+      local cut = o.delimiter and rest:find(o.delimiter, 1, true)
+      if cut then
+         local p = prefix .. rest:sub(1, cut + #o.delimiter - 1)
+         if not seen[p] then
+            seen[p] = true
+            entries[#entries + 1] = { prefix = p }
+         end
+      else
+         entries[#entries + 1] = { key = k }
+      end
+   end
+   local start = tonumber(o.token or "1")
+   local stop = #entries
+   if o.maxKeys then stop = math.min(stop, start + o.maxKeys - 1) end
+   local r = { items = {}, prefixes = {} }
+   for i = start, stop do
+      local e = entries[i]
+      if e.prefix then
+         r.prefixes[#r.prefixes + 1] = e.prefix
+      else
+         local obj = objects[e.key]
+         r.items[#r.items + 1] = { key = e.key, size = #obj.data,
+                                   modification = obj.modification,
+                                   etag = obj.etag }
+      end
+   end
+   if stop < #entries then r.next = tostring(stop + 1) end
+   return r
+end
+
+function Backend:copy(sb, sk, db, dk)
+   self:record("copy")
+   local objects, msg, info = self:bucketOf(sb)
+   if not objects then return nil, msg, info end
+   local o = objects[sk]
+   if not o then
+      return self:fail("NotFound", "NoSuchKey", "not found: " .. sk, 404)
+   end
+   local r, cmsg, cinfo = self:store1(db, dk, o.data, o)
+   if not r then return nil, cmsg, cinfo end
+   return true
+end
+
+function Backend:mpCreate(bucket, key, o)
+   self:record("mpCreate")
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   self.store.uploads = self.store.uploads or {}
+   local h = { bucket = bucket, key = key, parts = {}, opts = o or {} }
+   self.store.uploads[h] = true
+   return h
+end
+
+function Backend:mpPart(h, n, src, progress)
+   self:record("mpPart")
+   if not self.store.uploads[h] then
+      return self:fail("NotFound", "NoSuchUpload", "no such upload", 404)
+   end
+   local data = readAll(src, progress)
+   if not data then return errors.aborted(self.provider) end
+   h.parts[n] = data
+   return true
+end
+
+function Backend:mpComplete(h)
+   self:record("mpComplete")
+   if not self.store.uploads[h] then
+      return self:fail("NotFound", "NoSuchUpload", "no such upload", 404)
+   end
+   self.store.uploads[h] = nil
+   return self:store1(h.bucket, h.key, table.concat(h.parts), h.opts)
+end
+
+function Backend:mpAbort(h)
+   self:record("mpAbort")
+   self.store.uploads[h] = nil
+   return true
+end
+
+function Backend:presign(bucket, key, o)
+   self:record("presign")
+   if not self.presignable then
+      return self:fail("NotSupported", nil, "presign not supported")
+   end
+   return string.format("memory://%s/%s?method=%s&expires=%d", bucket, key,
+                        o.method, o.expires)
+end
+
+--- Number of unfinished multipart uploads.
+function M.openUploads(b)
+   local n = 0
+   for _ in pairs(b.store.uploads or {}) do n = n + 1 end
+   return n
+end
+
+return M
