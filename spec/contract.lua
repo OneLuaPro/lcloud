@@ -85,6 +85,8 @@ return function(cfg)
 
       teardown(function()
          if not b then return end
+         -- real folders (Azure HNS) only go with deleteTree
+         if b.deleteTree and b:deleteTree(bucket, prefix) then return end
          local token
          repeat
             local r = b:list(bucket, prefix, { token = token })

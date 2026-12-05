@@ -169,7 +169,7 @@ function Backend:delete(bucket, key)
 end
 
 -- the optional deleteTree method: everything below prefix, real folders
--- included, children first
+-- included, children first, then the folder named by the prefix
 function Backend:removeTree(bucket, prefix)
    self:record("deleteTree")
    local objects, msg, info = self:bucketOf(bucket)
@@ -182,6 +182,11 @@ function Backend:removeTree(bucket, prefix)
    for _, k in ipairs(keys) do
       local ok, dmsg, dinfo = self:delete(bucket, k)
       if not ok then return nil, dmsg, dinfo end
+   end
+   -- last the real folder named by the prefix itself
+   local own = objects[prefix:sub(1, -2)]
+   if prefix:sub(-1) == "/" and own and own.folder then
+      return self:delete(bucket, prefix:sub(1, -2))
    end
    return true
 end

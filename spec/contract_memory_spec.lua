@@ -9,3 +9,14 @@ require("spec.contract")({
    bucket = "bucket",
    new = function() return memory.new({ presign = false }) end,
 })
+
+-- like Azure with a hierarchical namespace: real folders, deleteTree
+require("spec.contract")({
+   name = "memory with folders",
+   provider = "memory",
+   bucket = "bucket",
+   new = function()
+      return memory.new({ presign = false, folders = true,
+                         deleteTree = true })
+   end,
+})
