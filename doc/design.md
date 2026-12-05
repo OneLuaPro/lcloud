@@ -44,8 +44,9 @@ someone else tells the architect.
 | `lua/lcloud/backend/s3.lua` | AWS S3 and S3-compatible services | devel-aws |
 | `lua/lcloud/backend/azure.lua` | Azure Blob Storage | devel-azure |
 | `lua/lcloud/backend/gcs.lua` | thin layer over `s3.lua` | devel-gcs |
-| `spec/core_*_spec.lua`, `spec/contract.lua`, `spec/lcloud_spec.lua`, `spec/path_spec.lua`, `spec/support/*` | core tests, shared contract test | architect |
+| `spec/core_*_spec.lua`, `spec/contract.lua`, `spec/lcloud_spec.lua`, `spec/path_spec.lua`, `spec/support/*` (except fakes) | core tests, shared contract test | architect |
 | `spec/backend_<provider>_spec.lua` | offline tests of a backend | test-\<provider\> |
+| `spec/support/fake<Provider>.lua` | fake of a provider behind `core.http`, for offline tests | test-\<provider\> |
 | `tests/live/<provider>.lua` | live tests against real accounts | test-\<provider\> |
 | `config.ld`, LDoc pages in `doc/` | LDoc | doc thread at the end |
 
@@ -141,7 +142,7 @@ Wrong arguments raise `error()`. For Azure, `bucket` is the container;
 | `mpCreate(bucket, key, o)` | like `put` | upload handle |
 | `mpPart(h, n, src, progress)` | part `n` from 1, a source of fixed size, a progress function or `nil` | `true` |
 | `mpComplete(h)` | | `{etag}` |
-| `mpAbort(h)` | | `true`, only once nothing is left open |
+| `mpAbort(h)` | | `true`, only once nothing is left open (Azure: see below) |
 | `presign(bucket, key, o)` | `o.expires` (seconds), `o.method` (`GET` or `PUT`) | URL |
 
 Plus the table `limits` with `minPart`, `maxPart`, `maxParts`,
@@ -161,6 +162,11 @@ Rules for all backends:
   token), the method returns `nil, errmsg, {kind = "NotSupported"}`.
 - Secrets never show up in messages: a backend adds its keys, tokens
   and secrets to an `errors.newMasker()` and masks every `errmsg`.
+
+Azure cannot delete single uncommitted blocks. Its `mpAbort` removes
+them when no blob exists under the key (by committing an empty block
+list and deleting the blob); an existing blob is left untouched, and
+Azure drops its uncommitted blocks after a week.
 
 `spec/support/memory.lua` is an in-memory backend that follows this
 interface; it is the reference for the shape of the results.
@@ -212,6 +218,21 @@ environment variables as the luasql checks.
 | `azure` with SAS | `accountName` + `sasToken` | |
 | `azure` with service principal | `tenantId`, `clientId`, `clientSecret`, `accountName` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_ACCOUNT` |
 | `gcs` | `keyId`, `secret` (HMAC key) | to be decided with devel-gcs |
+
+Optional fields and fallbacks beyond this table (accepted 2026-12-05):
+
+- `s3`: `AWS_DEFAULT_REGION` when `AWS_REGION` is unset, and
+  `AWS_ENDPOINT_URL_S3` before `AWS_ENDPOINT_URL`, as the AWS SDKs do.
+- `azure`: `endpoint` (the blob endpoint URL, also in path style as
+  with Azurite; needed for sovereign clouds and emulators) and
+  `authority` (the Azure AD host, default
+  `https://login.microsoftonline.com`).
+
+`cfg` of the wrong type or with wrong fields raises `error()`. When
+`cfg` is missing and the environment holds no credentials, `new`
+returns `nil, errmsg, {kind = "Auth", code = "NoCredentials"}`, and
+`fs:auth` passes that on: a missing variable is a matter of the
+machine, not a bug in the script.
 
 The service principal is part of version 1 (decided 2026-12-05). The
 probes showed that the Azure AD token takes a single request in Lua.
@@ -280,7 +301,10 @@ luacheck without warnings and uses only `core.*` instead of curl or
 OpenSSL directly. The architect checks this on every pull request of
 the devel threads.
 
-A backend spec runs the contract like this:
+The contract expects the bucket or container to exist. Creating it on
+an emulator (moto, Azurite) is the job of the backend spec
+(`spec/backend_<provider>_spec.lua`, test threads), not of the
+contract. A backend spec runs the contract like this:
 
 ```lua
 require("spec.contract")({
@@ -311,7 +335,7 @@ require("spec.contract")({
 
 ```
 busted
-luacheck lua spec
+luacheck lua spec tests
 ```
 
 `spec/core_http_spec.lua` starts a small local HTTP server
