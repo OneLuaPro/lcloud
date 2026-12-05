@@ -1,0 +1,49 @@
+# Build the LDoc reference and publish it on GitHub Pages.
+#
+# Pull requests only build it (and fail on any LDoc warning); a push to
+# master also deploys it. Needs Settings > Pages > Source "GitHub
+# Actions" in the repository.
+name: ldoc
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LDoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua-ldoc lua-markdown
+      - name: Build reference
+        run: ldoc --fatalwarnings .
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request'
+        with:
+          path: doc/ldoc
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
