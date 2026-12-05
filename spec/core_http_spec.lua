@@ -158,14 +158,19 @@ describe("core.http", function()
    end)
 
    it("reports transport errors and repeats them", function()
-      local r, msg, info = client:request({ url = "http://127.0.0.1:1/",
-                                            idempotent = true })
+      -- Windows answers a closed port only after retrying the SYN for
+      -- about 2 s, so the connect limit must be longer than that
+      local c = http.new({ provider = "test", timeout = 10, retries = 1,
+                           sleep = function(s) sleeps[#sleeps + 1] = s end })
+      local r, msg, info = c:request({ url = "http://127.0.0.1:1/",
+                                       idempotent = true })
+      c:close()
       assert.is_nil(r)
       assert.is_string(msg)
       assert.are.equal("test", info.provider)
       assert.are.equal("Transport", info.kind)
       assert.is_true(info.retryable)
-      assert.are.equal(3, #sleeps)
+      assert.are.equal(1, #sleeps)
    end)
 
    it("times out on a stalled transfer", function()

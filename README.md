@@ -16,4 +16,4 @@ Status: the shared core and the public API are in place; the backends
 for S3 and Azure are under way. The design and the interface between
 the parts are in [doc/design.md](doc/design.md).
 
-Tests: `busted` and `luacheck lua spec` in the repository root.
+Tests: `busted` and `luacheck lua spec tests` in the repository root.
