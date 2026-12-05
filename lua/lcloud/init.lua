@@ -457,7 +457,7 @@ end
 -- reading and writing
 
 --- Read an object, or a range of it, into a string.
--- @string uri
+-- @string uri the object; must not end in `/`
 -- @tab[opt] opts
 -- @int[opt] opts.offset first byte, from 0
 -- @int[opt] opts.length how many bytes; default up to the end

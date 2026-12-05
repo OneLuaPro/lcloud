@@ -350,8 +350,8 @@ file:rm() file:presign()
 
 Every method that talks to a provider returns `nil, errmsg, info` on a
 failure, as in "Error model". A URI ending in `/`, or naming only the
-bucket, is a "directory": `fs:write`, `download` and `presign` raise
-`error()` for it, `fs:upload` and `fs:copy` append the
+bucket, is a "directory": `fs:read`, `write`, `download` and
+`presign` raise `error()` for it, `fs:upload` and `fs:copy` append the
 file name. The CloudPath methods that call `fs` return what `fs`
 returns.
 
