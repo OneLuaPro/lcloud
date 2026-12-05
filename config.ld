@@ -11,7 +11,6 @@ file = {
 }
 dir = "doc/ldoc"
 format = "markdown"
-readme = "README.md"
-topics = { "doc/design.md" }
+topics = { "README.md", "doc/manual.md", "doc/design.md" }
 sort_modules = true
 no_space_before_args = true
