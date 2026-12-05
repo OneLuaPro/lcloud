@@ -217,12 +217,17 @@ environment variables as the luasql checks.
 | `azure` with key | `connectionString`, or `accountName` + `accountKey` | `AZURE_STORAGE_CONNECTION_STRING` |
 | `azure` with SAS | `accountName` + `sasToken` | |
 | `azure` with service principal | `tenantId`, `clientId`, `clientSecret`, `accountName` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_ACCOUNT` |
-| `gcs` | `keyId`, `secret` (HMAC key) | to be decided with devel-gcs |
+| `gcs` | `keyId`, `secret` (HMAC key), `endpoint`, `urlStyle` | `GCS_HMAC_ACCESS_ID`, `GCS_HMAC_SECRET` |
 
 Optional fields and fallbacks beyond this table (accepted 2026-12-05):
 
 - `s3`: `AWS_DEFAULT_REGION` when `AWS_REGION` is unset, and
   `AWS_ENDPOINT_URL_S3` before `AWS_ENDPOINT_URL`, as the AWS SDKs do.
+- `gcs`: `endpoint` (default `https://storage.googleapis.com`, e.g.
+  for an emulator) and `urlStyle` (default `"path"`). Other fields
+  raise `error()`. The backend derives from `s3.lua` through
+  `s3.new(cfg, opts, flavor)`; the flavor holds the provider name,
+  error codes, metadata prefixes and request id headers.
 - `azure`: `endpoint` (the blob endpoint URL, also in path style as
   with Azurite; needed for sovereign clouds and emulators) and
   `authority` (the Azure AD host, default
@@ -328,8 +333,10 @@ require("spec.contract")({
   in the core, without Lanes.
 - This document lives in the repository as `doc/design.md`.
 - Proxy: not tested yet; test-aws tests it once a proxy is at hand.
-- GCS: the environment variable names for the HMAC key and an account
-  are still missing.
+- GCS (decided 2026-12-05): the HMAC key comes from
+  `GCS_HMAC_ACCESS_ID` and `GCS_HMAC_SECRET`; the live tests use
+  `GCS_TEST_URL` (`gs://bucket/object`), as `AWS_TEST_S3_URL` for S3.
+  Google names the two parts of an HMAC key "access ID" and "secret".
 
 ## Running the tests
 
