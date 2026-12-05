@@ -1,0 +1,604 @@
+-- Tests of the S3 backend (lcloud.backend.s3).
+--
+-- Offline, always:
+--   * the reference SigV4 of spec/support/fakeS3.lua against the
+--     examples of the AWS documentation
+--   * the contract of spec/contract.lua against the fake S3, which
+--     checks every signature, once virtual-hosted (AWS) and once in
+--     path style with a session token (S3-compatible endpoint)
+--   * what is special to S3: URLs, signing, headers, metadata, the
+--     mapping of error codes, presigned URLs, masking of secrets
+--
+-- Against moto, only with LCLOUD_TEST_MOTO set to its URL (e.g.
+-- http://127.0.0.1:5000, started with `moto_server -p 5000`): the
+-- contract in path style. moto does not check signatures.
+--
+-- Against AWS, only with LCLOUD_TEST_LIVE=1: the contract against the
+-- bucket of AWS_TEST_S3_URL (or AWS_TEST_S3_BUCKET), with
+-- AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION and optionally
+-- AWS_SESSION_TOKEN. It moves about 11 MB up and 5 MB down and removes
+-- its objects below lcloud_contract/<random>/.
+
+local fakeS3 = require "spec.support.fakeS3"
+local crypto = require "lcloud.core.crypto"
+local errors = require "lcloud.core.errors"
+local stream = require "lcloud.core.stream"
+local util = require "lcloud.core.util"
+
+local KEY_ID = "AKIDLCLOUDTEST"
+-- with "/" and "+", which must survive signing and masking
+local SECRET = "lcloud/test+Secret/0123456789abcdefghijKLMN"
+local TOKEN = "FQoGZXIvYXdzEXAMPLE/session+token=="
+local REGION = "eu-central-1"
+local BUCKET = "lcloud-test"
+
+if not package.searchpath("lcloud.backend.s3", package.path) then
+   describe("s3 backend", function()
+      pending("lua/lcloud/backend/s3.lua is not there yet")
+   end)
+   return
+end
+
+-- The backend module and an object of it, with `httpModule` in place
+-- of lcloud.core.http while the module loads and `new` runs.
+local function load(httpModule, cfg, opts)
+   local saved = package.loaded["lcloud.core.http"]
+   package.loaded["lcloud.core.http"] = httpModule
+   package.loaded["lcloud.backend.s3"] = nil
+   local ok, s3 = pcall(require, "lcloud.backend.s3")
+   local b
+   if ok then ok, b = pcall(s3.new, cfg, opts or {}) end
+   package.loaded["lcloud.core.http"] = saved
+   package.loaded["lcloud.backend.s3"] = nil
+   if not ok then error(ok == false and b or s3, 0) end
+   return b, s3
+end
+
+local function newFake(extra)
+   local cfg = { keyId = KEY_ID, secret = SECRET, region = REGION,
+                 buckets = { BUCKET, "other-bucket" } }
+   for k, v in pairs(extra or {}) do cfg[k] = v end
+   return fakeS3.new(cfg)
+end
+
+local function awsCfg(extra)
+   local cfg = { keyId = KEY_ID, secret = SECRET, region = REGION }
+   for k, v in pairs(extra or {}) do cfg[k] = v end
+   return cfg
+end
+
+-- check the shape of a failure and return its info
+local function failure(kind, r, msg, info)
+   assert.is_nil(r)
+   assert.is_string(msg)
+   assert.is_table(info, "a failure needs an info table")
+   assert.are.equal("s3", info.provider)
+   assert.are.equal(kind, info.kind, msg)
+   assert.are.equal(errors.kinds[kind], info.retryable)
+   if info.requestId ~= nil then assert.is_string(info.requestId) end
+   if info.code ~= nil then assert.is_string(info.code) end
+   return info, msg
+end
+
+----------------------------------------------------------------------
+
+describe("s3: the reference SigV4 of the fake", function()
+   -- the examples of "Authenticating Requests: Using the Authorization
+   -- Header" and "Using Query Parameters" in the S3 API reference
+   local secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+   local empty = "e3b0c44298fc1c149afbf4c8996fb924"
+      .. "27ae41e4649b934ca495991b7852b855"
+
+   it("signs GET with a range as AWS does", function()
+      local sig = fakeS3.signature({
+            method = "GET", path = "/test.txt", query = {},
+            headers = { host = "examplebucket.s3.amazonaws.com",
+                        range = "bytes=0-9",
+                        ["x-amz-content-sha256"] = empty,
+                        ["x-amz-date"] = "20130524T000000Z" },
+            payloadHash = empty, amzDate = "20130524T000000Z",
+            region = "us-east-1", secret = secret })
+      assert.are.equal("f0e8bdb87c964420e857bd35b5d6ed31"
+                          .. "0bd44f0170aba48dd91039c6036bdb41", sig)
+   end)
+
+   it("signs a presigned GET as AWS does", function()
+      local sig = fakeS3.signature({
+            method = "GET", path = "/test.txt",
+            query = {
+               ["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256",
+               ["X-Amz-Credential"] = "AKIAIOSFODNN7EXAMPLE/20130524/"
+                  .. "us-east-1/s3/aws4_request",
+               ["X-Amz-Date"] = "20130524T000000Z",
+               ["X-Amz-Expires"] = "86400",
+               ["X-Amz-SignedHeaders"] = "host",
+            },
+            headers = { host = "examplebucket.s3.amazonaws.com" },
+            payloadHash = fakeS3.UNSIGNED, amzDate = "20130524T000000Z",
+            region = "us-east-1", secret = secret })
+      assert.are.equal("aeeed9bbccd4d02ee5c0109b86d86835"
+                          .. "f995330da4c265957d157751f604d404", sig)
+   end)
+end)
+
+----------------------------------------------------------------------
+
+do
+   local fake = newFake()
+   require("spec.contract")({
+      name = "s3 against the fake, virtual-hosted",
+      provider = "s3",
+      bucket = BUCKET,
+      fetch = false,
+      new = function() return (load(fake.http, awsCfg())) end,
+   })
+end
+
+do
+   local fake = newFake({ sessionToken = TOKEN })
+   require("spec.contract")({
+      name = "s3 against the fake, path style with a session token",
+      provider = "s3",
+      bucket = BUCKET,
+      fetch = false,
+      new = function()
+         return (load(fake.http, awsCfg({
+                         endpoint = "http://127.0.0.1:9000",
+                         sessionToken = TOKEN })))
+      end,
+   })
+end
+
+----------------------------------------------------------------------
+
+describe("s3 specifics", function()
+   local fake, b
+
+   before_each(function()
+      fake = newFake()
+      b = load(fake.http, awsCfg())
+   end)
+
+   describe("new", function()
+      it("makes its client through core.http with the options",
+         function()
+            local f = newFake()
+            load(f.http, awsCfg(), { proxy = "http://proxy:3128",
+                                     timeout = 7, retries = 1 })
+            assert.are.equal(1, #f.clients)
+            local o = f.clients[1].opts
+            assert.are.equal("s3", o.provider)
+            assert.are.equal("http://proxy:3128", o.proxy)
+            assert.are.equal(7, o.timeout)
+            assert.are.equal(1, o.retries)
+      end)
+
+      it("has the limits of S3", function()
+         assert.are.same({ minPart = 5 * 1024 ^ 2, maxPart = 5 * 1024 ^ 3,
+                           maxParts = 10000, maxSinglePut = 5 * 1024 ^ 3 },
+                         { minPart = b.limits.minPart,
+                           maxPart = b.limits.maxPart,
+                           maxParts = b.limits.maxParts,
+                           maxSinglePut = b.limits.maxSinglePut })
+      end)
+
+      it("reads the environment without cfg", function()
+         local env = {
+            AWS_ACCESS_KEY_ID = KEY_ID, AWS_SECRET_ACCESS_KEY = SECRET,
+            AWS_SESSION_TOKEN = TOKEN, AWS_REGION = REGION,
+            AWS_ENDPOINT_URL = "http://127.0.0.1:9000",
+         }
+         local f = newFake({ sessionToken = TOKEN })
+         stub(util, "var", function(name) return env[name] end)
+         local ok, eb = pcall(load, f.http, nil)
+         util.var:revert()
+         assert(ok, eb)
+         assert(eb:put(BUCKET, "env.txt", "x", {}))
+         local r = f:last()
+         assert.are.equal("http://127.0.0.1:9000/lcloud-test/env.txt",
+                          r.url)
+         assert.are.equal(TOKEN, r.headers["x-amz-security-token"])
+         assert.are.equal("x", eb:get(BUCKET, "env.txt"))
+      end)
+   end)
+
+   describe("URLs", function()
+      it("addresses AWS virtual-hosted", function()
+         assert(b:put(BUCKET, "a/b.txt", "x", {}))
+         assert.are.equal("https://lcloud-test.s3.eu-central-1"
+                             .. ".amazonaws.com/a/b.txt", fake:last().url)
+      end)
+
+      it("addresses AWS in path style with urlStyle = path", function()
+         local pb = load(fake.http, awsCfg({ urlStyle = "path" }))
+         assert(pb:put(BUCKET, "a/b.txt", "x", {}))
+         local r = fake:last()
+         assert.are.equal("path", r.style)
+         assert.are.equal("https", r.scheme)
+         assert.are.equal("/lcloud-test/a/b.txt", r.path)
+         assert.are.equal("x", pb:get(BUCKET, "a/b.txt"))
+      end)
+
+      it("uses path style for an endpoint", function()
+         local eb = load(fake.http,
+                         awsCfg({ endpoint = "http://127.0.0.1:9000" }))
+         assert(eb:put(BUCKET, "k.txt", "x", {}))
+         assert.are.equal("http://127.0.0.1:9000/lcloud-test/k.txt",
+                          fake:last().url)
+      end)
+
+      it("uses virtual hosts for an endpoint with urlStyle = vhost",
+         function()
+            fake.endpointHost = "minio.local"
+            local eb = load(fake.http,
+                            awsCfg({ endpoint = "https://minio.local:9000",
+                                     urlStyle = "vhost" }))
+            assert(eb:put(BUCKET, "k.txt", "x", {}))
+            assert.are.equal("https://lcloud-test.minio.local:9000/k.txt",
+                             fake:last().url)
+      end)
+
+      it("encodes keys and gets them back unchanged", function()
+         local key = "dir/a b+c%\195\188~(1)&=.txt"
+         assert(b:put(BUCKET, key, "odd", {}))
+         assert.are.equal("/dir/a%20b%2Bc%25%C3%BC~%281%29%26%3D.txt",
+                          fake:last().path)
+         assert.are.equal("odd", b:get(BUCKET, key))
+         assert.are.equal(3, assert(b:head(BUCKET, key)).size)
+         local r = assert(b:list(BUCKET, "dir/", {}))
+         assert.are.equal(key, r.items[1].key)
+         assert.is_true(b:copy(BUCKET, key, "other-bucket", key))
+         assert.are.equal("odd", b:get("other-bucket", key))
+         assert.is_true(b:delete(BUCKET, key))
+      end)
+   end)
+
+   describe("signing", function()
+      it("hashes a string body and signs a source unsigned", function()
+         assert(b:put(BUCKET, "s.txt", "body", {}))
+         assert.are.equal(crypto.sha256Hex("body"),
+                          fake:last().headers["x-amz-content-sha256"])
+         assert(b:put(BUCKET, "src.txt", stream.stringSource("body"), {}))
+         assert.are.equal(fakeS3.UNSIGNED,
+                          fake:last().headers["x-amz-content-sha256"])
+      end)
+
+      it("sends the session token", function()
+         local f = newFake({ sessionToken = TOKEN })
+         local tb = load(f.http, awsCfg({ sessionToken = TOKEN }))
+         assert(tb:put(BUCKET, "t.txt", "x", {}))
+         assert.are.equal(TOKEN, f:last().headers["x-amz-security-token"])
+         assert.are.equal("x", tb:get(BUCKET, "t.txt"))
+         local url = assert(tb:presign(BUCKET, "t.txt",
+                                       { expires = 60, method = "GET" }))
+         local status, _, body = f:handle({ url = url })
+         assert.are.equal(200, status)
+         assert.are.equal("x", body)
+      end)
+
+      it("reports a wrong secret as Auth", function()
+         local wb = load(fake.http, awsCfg({ secret = "wrong-secret" }))
+         -- HEAD has no body, so its 403 cannot tell Auth apart
+         local _, _, info = wb:head(BUCKET, "x")
+         assert.are.equal(403, info.status)
+         info = failure("Auth", wb:get(BUCKET, "x"))
+         assert.are.equal("SignatureDoesNotMatch", info.code)
+      end)
+
+      it("reports an unknown key id as Auth", function()
+         local wb = load(fake.http, awsCfg({ keyId = "AKIDUNKNOWN" }))
+         local info = failure("Auth", wb:put(BUCKET, "x", "x", {}))
+         assert.are.equal("InvalidAccessKeyId", info.code)
+      end)
+
+      it("marks GET, HEAD, DELETE and PUT from a source idempotent",
+         function()
+            assert(b:put(BUCKET, "i.txt", stream.stringSource("i"), {}))
+            assert.is_true(fake:last("PUT").idempotent)
+            assert(b:head(BUCKET, "i.txt"))
+            assert.is_true(fake:last("HEAD").idempotent)
+            assert(b:get(BUCKET, "i.txt"))
+            assert.is_true(fake:last("GET").idempotent)
+            assert(b:list(BUCKET, "", {}))
+            assert.is_true(fake:last("GET").idempotent)
+            assert(b:delete(BUCKET, "i.txt"))
+            assert.is_true(fake:last("DELETE").idempotent)
+      end)
+   end)
+
+   describe("attributes", function()
+      local function listing(token)
+         return '<?xml version="1.0" encoding="UTF-8"?>\n'
+            .. '<ListBucketResult xmlns="http://s3.amazonaws.com/'
+            .. 'doc/2006-03-01/"><Name>lcloud-test</Name>'
+            .. "<Prefix>p/</Prefix><KeyCount>2</KeyCount>"
+            .. "<MaxKeys>2</MaxKeys><Delimiter>/</Delimiter>"
+            .. "<IsTruncated>" .. (token and "true" or "false")
+            .. "</IsTruncated>"
+            .. (token and ("<NextContinuationToken>" .. token
+                              .. "</NextContinuationToken>") or "")
+            .. "<Contents><Key>p/a&amp;b.txt</Key>"
+            .. "<LastModified>2009-10-12T17:50:30.000Z"
+            .. "</LastModified><ETag>&quot;fba9dede5f27731c9771645"
+            .. "a39863328&quot;</ETag><Size>434234</Size>"
+            .. "<StorageClass>STANDARD</StorageClass></Contents>"
+            .. "<CommonPrefixes><Prefix>p/sub/</Prefix>"
+            .. "</CommonPrefixes></ListBucketResult>"
+      end
+
+      it("sends content type and metadata and reads them back", function()
+         assert(b:put(BUCKET, "m.txt", "m", {
+                         contentType = "text/csv",
+                         metadata = { purpose = "test",
+                                      ["two-words"] = "a b" } }))
+         local h = fake:last().headers
+         assert.are.equal("text/csv", h["content-type"])
+         assert.are.equal("test", h["x-amz-meta-purpose"])
+         assert.are.equal("a b", h["x-amz-meta-two-words"])
+         local st = assert(b:head(BUCKET, "m.txt"))
+         assert.are.equal("text/csv", st.contentType)
+         assert.are.same({ purpose = "test", ["two-words"] = "a b" },
+                         st.metadata)
+      end)
+
+      it("takes size, time and etag from the headers of HEAD", function()
+         fake:inject(function()
+               return 200, {
+                  ["content-length"] = "1234",
+                  ["last-modified"] = "Wed, 21 Oct 2015 07:28:00 GMT",
+                  ["etag"] = '"9b2cf535f27731c974343645a3985328"',
+                  ["content-type"] = "application/zip",
+                  ["x-amz-meta-author"] = "kritzel",
+                  ["x-amz-request-id"] = "R1",
+               }, ""
+         end)
+         local st = assert(b:head(BUCKET, "h.zip"))
+         assert.are.equal(1234, st.size)
+         assert.are.equal(util.timegm(2015, 10, 21, 7, 28, 0),
+                          st.modification)
+         assert.are.equal("9b2cf535f27731c974343645a3985328", st.etag)
+         assert.are.equal("application/zip", st.contentType)
+         assert.are.same({ author = "kritzel" }, st.metadata)
+      end)
+
+      it("parses a listing as AWS sends it", function()
+         local token = "1ueGcxLPRx1Tr/XYExHnhbYLgveDsH+t1Ezvp="
+         local function answer(t)
+            return function()
+               return 200, { ["content-type"] = "application/xml" },
+               listing(t)
+            end
+         end
+         fake:inject(answer(token))
+         local r = assert(b:list(BUCKET, "p/", { delimiter = "/",
+                                                 maxKeys = 2 }))
+         local q = fake:last().query
+         assert.are.equal("p/", q.prefix)
+         assert.are.equal("/", q.delimiter)
+         assert.are.equal("2", q["max-keys"])
+         assert.are.equal(1, #r.items)
+         local item = r.items[1]
+         -- no EncodingType in the answer: the key is as it stands
+         assert.are.equal("p/a&b.txt", item.key)
+         assert.are.equal(434234, item.size)
+         assert.are.equal(util.timegm(2009, 10, 12, 17, 50, 30),
+                          item.modification)
+         assert.are.equal("fba9dede5f27731c9771645a39863328", item.etag)
+         assert.are.same({ "p/sub/" }, r.prefixes)
+         assert.are.equal(token, r.next)
+
+         fake:inject(answer(nil))
+         r = assert(b:list(BUCKET, "p/", { delimiter = "/", maxKeys = 2,
+                                           token = r.next }))
+         assert.are.equal(token, fake:last().query["continuation-token"])
+         assert.is_nil(r.next)
+      end)
+
+      it("sends ranges as AWS expects them", function()
+         assert(b:put(BUCKET, "r.txt", "0123456789", {}))
+         assert.are.equal("0", b:get(BUCKET, "r.txt", { range = { 0, 0 } }))
+         assert.are.equal("bytes=0-0", fake:last().headers.range)
+         assert.are.equal("789", b:get(BUCKET, "r.txt", { range = { 7 } }))
+         assert.are.equal("bytes=7-", fake:last().headers.range)
+         local info = failure("Invalid", b:get(BUCKET, "r.txt",
+                                               { range = { 20, 30 } }))
+         assert.are.equal(416, info.status)
+         assert.are.equal("InvalidRange", info.code)
+      end)
+
+      it("copies across buckets with the source encoded", function()
+         assert(b:put(BUCKET, "c/s p+.txt", "c", { contentType = "x/y" }))
+         assert.is_true(b:copy(BUCKET, "c/s p+.txt", "other-bucket",
+                               "d.txt"))
+         assert.are.equal("c", b:get("other-bucket", "d.txt"))
+         failure("NotFound", b:copy(BUCKET, "c/missing", BUCKET, "e"))
+      end)
+   end)
+
+   describe("errors", function()
+      -- status, code, kind
+      local cases = {
+         { 404, "NoSuchKey", "NotFound" },
+         { 404, "NoSuchBucket", "NotFound" },
+         { 403, "AccessDenied", "AccessDenied" },
+         { 403, "SignatureDoesNotMatch", "Auth" },
+         { 403, "InvalidAccessKeyId", "Auth" },
+         { 400, "ExpiredToken", "Auth" },
+         { 412, "PreconditionFailed", "Conflict" },
+         { 400, "InvalidArgument", "Invalid" },
+         { 503, "SlowDown", "Throttled" },
+         { 500, "InternalError", "Server" },
+         { 503, "ServiceUnavailable", "Throttled" },
+      }
+      for _, c in ipairs(cases) do
+         it(c[2] .. " is " .. c[3], function()
+            fake:inject(function()
+                  return fake:error(c[1], c[2], "message of " .. c[2])
+            end)
+            local info, msg = failure(c[3], b:get(BUCKET, "e.txt"))
+            assert.are.equal(c[1], info.status)
+            assert.are.equal(c[2], info.code)
+            assert.is_string(info.requestId)
+            assert.is_truthy(msg:find("message of " .. c[2], 1, true))
+         end)
+      end
+
+      it("maps HEAD without a body by its status", function()
+         local info = failure("NotFound", b:head(BUCKET, "missing"))
+         assert.are.equal(404, info.status)
+         assert.is_string(info.requestId)
+         fake:inject(function() return fake:error(403, "x", "", "HEAD") end)
+         failure("AccessDenied", b:head(BUCKET, "x"))
+         -- some services send no request id
+         fake:inject(function() return 404, {}, "" end)
+         info = failure("NotFound", b:head(BUCKET, "x"))
+         assert.is_nil(info.requestId)
+      end)
+
+      it("reports a missing bucket as NotFound", function()
+         local info = failure("NotFound", b:list("no-bucket", "", {}))
+         assert.are.equal("NoSuchBucket", info.code)
+         failure("NotFound", b:put("no-bucket", "k", "x", {}))
+      end)
+
+      it("fails a completion that answers 200 with an error", function()
+         local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
+         assert(b:mpPart(h, 1, stream.stringSource("tiny")))
+         fake:inject(function()
+               return 200, { ["x-amz-request-id"] = "R2" },
+               '<?xml version="1.0" encoding="UTF-8"?>\n\n<Error><Code>'
+                  .. "InternalError</Code><Message>We encountered an"
+                  .. " internal error.</Message></Error>"
+         end)
+         local info = failure("Server", b:mpComplete(h))
+         assert.are.equal("InternalError", info.code)
+         assert.is_true(b:mpAbort(h))
+      end)
+
+      it("fails a copy that answers 200 with an error", function()
+         assert(b:put(BUCKET, "c.txt", "c", {}))
+         fake:inject(function()
+               return 200, {},
+               "<Error><Code>SlowDown</Code><Message>slow</Message>"
+                  .. "</Error>"
+         end)
+         failure("Throttled", b:copy(BUCKET, "c.txt", BUCKET, "c2.txt"))
+      end)
+
+      it("passes failures of the transport on, masked", function()
+         fake:inject(function()
+               return errors.fail("connect failed: " .. SECRET,
+                                  { provider = "s3", kind = "Transport",
+                                    code = "COULDNT_CONNECT" })
+         end)
+         local _, msg = failure("Transport", b:get(BUCKET, "t.txt"))
+         assert.is_nil(msg:find(SECRET, 1, true))
+      end)
+
+      it("masks the secret in messages of the service", function()
+         fake:inject(function()
+               return fake:error(403, "AccessDenied", "denied for "
+                                    .. SECRET)
+         end)
+         local _, msg = failure("AccessDenied", b:get(BUCKET, "x"))
+         assert.is_nil(msg:find(SECRET, 1, true))
+      end)
+
+      it("aborts a part through progress and leaves nothing open",
+         function()
+            local h = assert(b:mpCreate(BUCKET, "ab.bin", {}))
+            failure("Aborted", b:mpPart(h, 1, stream.stringSource(
+                                           string.rep("x", 70000)),
+                                        function() return false end))
+            assert.is_true(b:mpAbort(h))
+            assert.is_nil(next(fake.buckets[BUCKET].uploads))
+      end)
+   end)
+
+   describe("presign", function()
+      it("signs GET for the host only, with the expiry", function()
+         assert(b:put(BUCKET, "p q.txt", "presigned", {}))
+         local url = assert(b:presign(BUCKET, "p q.txt",
+                                      { expires = 600, method = "GET" }))
+         local scheme, host, path, qs = fakeS3.splitUrl(url)
+         assert.are.equal("https", scheme)
+         assert.are.equal("lcloud-test.s3.eu-central-1.amazonaws.com", host)
+         assert.are.equal("/p%20q.txt", path)
+         assert.is_truthy(qs:find("X-Amz-Expires=600", 1, true))
+         assert.is_truthy(qs:find("X-Amz-SignedHeaders=host", 1, true))
+         assert.is_nil(url:find(SECRET, 1, true))
+         local status, _, body = fake:handle({ url = url })
+         assert.are.equal(200, status)
+         assert.are.equal("presigned", body)
+         status = fake:handle({ method = "DELETE", url = url })
+         assert.are.equal(403, status)
+         assert.are.equal("presigned", b:get(BUCKET, "p q.txt"))
+      end)
+
+      it("signs PUT", function()
+         local url = assert(b:presign(BUCKET, "up.txt",
+                                      { expires = 60, method = "PUT" }))
+         local status = fake:handle({ method = "PUT", url = url,
+                                      body = "uploaded" })
+         assert.are.equal(200, status)
+         assert.are.equal("uploaded", b:get(BUCKET, "up.txt"))
+      end)
+   end)
+
+   describe("misuse", function()
+      it("raises errors for wrong arguments", function()
+         assert.has_error(function() b:head(nil, "k") end)
+         assert.has_error(function() b:head(BUCKET, nil) end)
+         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end)
+         assert.has_error(function() b:get(BUCKET, {}, {}) end)
+      end)
+   end)
+end)
+
+----------------------------------------------------------------------
+
+local moto = util.var("LCLOUD_TEST_MOTO")
+if moto then
+   local http = require "lcloud.core.http"
+   local created
+   require("spec.contract")({
+      name = "s3 against moto at " .. moto,
+      provider = "s3",
+      bucket = BUCKET,
+      new = function()
+         if not created then
+            -- moto takes any signature, so the bucket needs none
+            local status = http.request({
+                  method = "PUT", url = moto:gsub("/$", "") .. "/" .. BUCKET })
+            assert(status == 200 or status == 409,
+                   "cannot create the bucket in moto: "
+                      .. tostring(status))
+            created = true
+         end
+         return (load(http, { keyId = "moto", secret = "moto",
+                              region = "us-east-1", endpoint = moto }))
+      end,
+   })
+else
+   describe("s3 against moto", function()
+      pending("set LCLOUD_TEST_MOTO, e.g. to http://127.0.0.1:5000")
+   end)
+end
+
+local live = util.var("LCLOUD_TEST_LIVE") == "1"
+local liveBucket = util.var("AWS_TEST_S3_BUCKET")
+   or (util.var("AWS_TEST_S3_URL") or ""):match("^s3://([^/]+)")
+if live and liveBucket then
+   require("spec.contract")({
+      name = "s3 against AWS, bucket " .. liveBucket,
+      provider = "s3",
+      bucket = liveBucket,
+      new = function()
+         return (load(require "lcloud.core.http", nil))
+      end,
+   })
+else
+   describe("s3 against AWS", function()
+      pending("set LCLOUD_TEST_LIVE=1 and AWS_TEST_S3_URL")
+   end)
+end
