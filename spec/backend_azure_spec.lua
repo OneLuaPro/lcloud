@@ -20,8 +20,15 @@
 --
 --     azurite-blob --location <dir> --blobHost 127.0.0.1
 --
--- The service principal cannot be tried against Azurite; the live test
--- tests/live/azure.lua covers it.
+-- The service principal cannot be tried against Azurite.
+--
+-- Against Azure, only with LCLOUD_TEST_LIVE=1: the contract against the
+-- container AZURE_TEST_CONTAINER (default duckdbtest), with the account
+-- key of AZURE_STORAGE_CONNECTION_STRING and with the service principal
+-- of AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and
+-- AZURE_STORAGE_ACCOUNT, each where it is set. Each run moves about
+-- 4 MiB up and 2 MiB down and removes its objects below
+-- lcloud_contract/<random>/. tests/live/azure.lua tests more cases.
 
 local crypto = require "lcloud.core.crypto"
 local errors = require "lcloud.core.errors"
@@ -1137,3 +1144,47 @@ describe("azure backend against Azurite", function()
       end)
    end)
 end)
+
+----------------------------------------------------------------------
+-- Azure
+
+local live = util.var("LCLOUD_TEST_LIVE") == "1"
+local liveContainer = util.var("AZURE_TEST_CONTAINER") or "duckdbtest"
+local liveCs = util.var("AZURE_STORAGE_CONNECTION_STRING")
+local liveSp = {
+   tenantId = util.var("AZURE_TENANT_ID"),
+   clientId = util.var("AZURE_CLIENT_ID"),
+   clientSecret = util.var("AZURE_CLIENT_SECRET"),
+   accountName = util.var("AZURE_STORAGE_ACCOUNT"),
+}
+
+if available and live and liveCs then
+   require("spec.contract")({
+      name = "azure with Shared Key, container " .. liveContainer,
+      provider = "azure",
+      bucket = liveContainer,
+      new = function()
+         return require(MODULE).new({ connectionString = liveCs }, {})
+      end,
+   })
+else
+   describe("azure with Shared Key against Azure", function()
+      pending("set LCLOUD_TEST_LIVE=1 and"
+                 .. " AZURE_STORAGE_CONNECTION_STRING")
+   end)
+end
+
+if available and live and liveSp.tenantId and liveSp.clientId
+   and liveSp.clientSecret and liveSp.accountName then
+   require("spec.contract")({
+      name = "azure with a service principal, container " .. liveContainer,
+      provider = "azure",
+      bucket = liveContainer,
+      new = function() return require(MODULE).new(liveSp, {}) end,
+   })
+else
+   describe("azure with a service principal against Azure", function()
+      pending("set LCLOUD_TEST_LIVE=1, AZURE_TENANT_ID, AZURE_CLIENT_ID,"
+                 .. " AZURE_CLIENT_SECRET and AZURE_STORAGE_ACCOUNT")
+   end)
+end
