@@ -599,19 +599,33 @@ for _, s in ipairs(SCENARIO_LIST) do
    end
 end
 
--- remove the test objects with whatever credentials there are
+-- remove the test objects with whatever credentials there are; on an
+-- account with a hierarchical namespace, folders are entries of their
+-- own that can only go once empty, so the deepest names go first
 if not args.keep then
    local b = CS and withKey() or (hasSp and withSp())
    if b then
-      local left, token = 0, nil
+      local keys, token = {}, nil
       repeat
          local r = b:list(CONTAINER, PREFIX, { token = token })
          if not r then break end
-         for _, item in ipairs(r.items) do
-            if not b:delete(CONTAINER, item.key) then left = left + 1 end
-         end
+         for _, item in ipairs(r.items) do keys[#keys + 1] = item.key end
          token = r.next
       until not token
+      table.sort(keys, function(x, y)
+                    local dx = select(2, x:gsub("/", ""))
+                    local dy = select(2, y:gsub("/", ""))
+                    if dx ~= dy then return dx > dy end
+                    return x > y
+      end)
+      local left = 0
+      for _, key in ipairs(keys) do
+         local ok, msg, inf = b:delete(CONTAINER, key)
+         if not ok then
+            left = left + 1
+            info("cannot delete " .. key .. ": " .. why(msg, inf))
+         end
+      end
       check("clean up below " .. PREFIX, left == 0, left .. " left")
    end
 end
