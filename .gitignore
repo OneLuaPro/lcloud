@@ -41,3 +41,6 @@ luac.out
 
 # LDoc output
 doc/ldoc/
+
+# CMake build directory
+build/
