@@ -539,10 +539,35 @@ function scenarios.api()
             or why(msg, inf))
    local p = fs:path(base) / "sub" / "copy.txt"
    check("api: CloudPath reads", p:read() == "written")
+   st, msg, inf = fs:stat(base .. "sub")
+   check("api: stat of a folder says directory",
+         st and st.mode == "directory",
+         st and ("mode " .. tostring(st.mode)) or why(msg, inf))
+   list, msg, inf = fs:ls(base, { recursive = true })
+   names = {}
+   local folderAsFile = false
+   for _, e in ipairs(list or {}) do
+      names[#names + 1] = e.name
+      if e.mode == "file" and (e.key:match("/sub$") or e.size == 0) then
+         folderAsFile = true
+      end
+   end
+   check("api: ls recursive shows files only, no folders",
+         list and #list == 3 and not folderAsFile,
+         list and table.concat(names, ",") or why(msg, inf))
    r, msg, inf = fs:rm(base, { recursive = true })
    check("api: rm recursive", r, why(msg, inf))
    list = fs:ls(base, { recursive = true })
    check("api: nothing is left", list and #list == 0)
+   -- on an account with a hierarchical namespace, the folders sub and
+   -- api must be gone too
+   local b = withKey()
+   for _, dir in ipairs({ k("api/sub"), k("api") }) do
+      local hst, hmsg, hinf = b:head(CONTAINER, dir)
+      check("api: no empty folder " .. dir .. " is left",
+            hst == nil and hinf and hinf.kind == "NotFound",
+            hst and "still there" or why(hmsg, hinf))
+   end
 end
 
 function scenarios.large()
