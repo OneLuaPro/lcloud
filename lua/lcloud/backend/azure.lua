@@ -22,7 +22,8 @@
 --
 -- Without `cfg`, the backend reads `AZURE_STORAGE_CONNECTION_STRING`,
 -- or else `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
--- and `AZURE_STORAGE_ACCOUNT`.
+-- and `AZURE_STORAGE_ACCOUNT`; when none are set, `new` fails with kind
+-- `Auth` and code `NoCredentials`.
 --
 -- Internal module; scripts use it through `lcloud`.
 -- @module lcloud.backend.azure
@@ -203,9 +204,13 @@ local function fromEnvironment()
       and cfg.accountName then
       return cfg
    end
-   error("azure: no credentials; set AZURE_STORAGE_CONNECTION_STRING, or"
-            .. " AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and"
-            .. " AZURE_STORAGE_ACCOUNT", 3)
+   return errors.fail("azure: no credentials; set"
+                         .. " AZURE_STORAGE_CONNECTION_STRING, or"
+                         .. " AZURE_TENANT_ID, AZURE_CLIENT_ID,"
+                         .. " AZURE_CLIENT_SECRET and"
+                         .. " AZURE_STORAGE_ACCOUNT",
+                      { provider = "azure", kind = "Auth",
+                        code = "NoCredentials" })
 end
 
 local function checkString(cfg, name)
@@ -226,12 +231,18 @@ Backend.__index = Backend
 -- @tab[opt] cfg the settings, see the module description; without it,
 -- the environment
 -- @tab[opt] opts `proxy`, `timeout` and `retries` for `core.http`
--- @treturn tab the backend object
+-- @treturn ?tab the backend object; without `cfg` and without
+-- credentials in the environment `nil, msg, info` with kind `Auth`
+-- and code `NoCredentials`
 function M.new(cfg, opts)
    if cfg ~= nil and type(cfg) ~= "table" then
       error("azure: cfg must be a table", 2)
    end
-   cfg = cfg or fromEnvironment()
+   if cfg == nil then
+      local msg, info
+      cfg, msg, info = fromEnvironment()
+      if not cfg then return nil, msg, info end
+   end
    opts = opts or {}
    for _, f in ipairs({ "connectionString", "accountName", "accountKey",
                         "sasToken", "tenantId", "clientId",
@@ -741,7 +752,8 @@ end
 
 --- A URL that allows one method on a blob without credentials.
 -- With an account key, a service SAS; with a SAS token, the URL with
--- that token; with an Azure AD token, `NotSupported`.
+-- that token as it is, which ignores `expires` and `method`; with an
+-- Azure AD token, `NotSupported`.
 -- For `PUT`, the client must send `x-ms-blob-type: BlockBlob`.
 -- @string container
 -- @string key the blob name
