@@ -179,7 +179,8 @@ object-store view (decided 2026-12-05):
   empty folder.
 - A backend with real folders implements `deleteTree`, which removes
   everything below a prefix, children before parents, folders
-  included. `fs:rm` with `recursive = true` uses it; without it, the
+  included, and last the real folder named by the prefix itself
+  (`a/b` for `a/b/`). `fs:rm` with `recursive = true` uses it; without it, the
   API deletes the listed objects in descending key order (children
   first) and then the object itself.
 
