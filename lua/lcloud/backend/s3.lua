@@ -5,9 +5,10 @@
 -- interface of `doc/design.md`; the API in `lcloud` is its only user.
 --
 -- Besides AWS, any service with the S3 API works through `endpoint`,
--- `region` and `urlStyle`, e.g. MinIO, moto or Google Cloud Storage
--- with an HMAC key (`endpoint = "https://storage.googleapis.com"`,
--- `region = "auto"`).
+-- `region` and `urlStyle`, e.g. MinIO or moto. A service that answers
+-- differently in details (provider name, error codes, metadata and
+-- request id headers) derives its backend through a `flavor`, as
+-- `lcloud.backend.gcs` does for Google Cloud Storage.
 --
 -- Large uploads are signed with `UNSIGNED-PAYLOAD`: hashing the body
 -- in Lua would read every byte twice. TLS protects the content on the
@@ -87,6 +88,23 @@ local kindOfCode = {
    ServiceUnavailable = "Throttled",
    InternalError = "Server",
    RequestTimeout = "Timeout",
+}
+M.kindOfCode = kindOfCode
+
+--- What sets AWS S3 apart from a service with the S3 API.
+--
+-- A derived backend such as `lcloud.backend.gcs` passes its own
+-- flavor to `new`; every field is required.
+-- @table flavor
+-- @field provider the name in `info.provider` and in messages
+-- @field kindOfCode error codes and their `kind`
+-- @field metaPrefixes response header prefixes of user metadata
+-- @field requestIdHeaders response headers with the request id
+M.flavor = {
+   provider = "s3",
+   kindOfCode = kindOfCode,
+   metaPrefixes = { "x-amz-meta-" },
+   requestIdHeaders = { "x-amz-request-id" },
 }
 
 ----------------------------------------------------------------------
@@ -201,24 +219,24 @@ local function fromEnvironment()
    }
 end
 
-local function checkField(cfg, name, required)
+local function checkField(who, cfg, name, required)
    local v = cfg[name]
    if v == nil and not required then return end
    if type(v) ~= "string" or v == "" then
-      error("s3: cfg." .. name .. " must be a non-empty string", 3)
+      error(who .. ": cfg." .. name .. " must be a non-empty string", 3)
    end
 end
 
 -- scheme, host (as in the Host header) and base path of an endpoint
-local function parseEndpoint(endpoint)
+local function parseEndpoint(who, endpoint)
    local scheme, authority, path =
       endpoint:match("^(%a[%w+.-]*)://([^/?#]+)([^?#]*)$")
    if not scheme then
-      error("s3: endpoint must look like https://host[:port][/path]", 3)
+      error(who .. ": endpoint must look like https://host[:port][/path]", 3)
    end
    scheme = scheme:lower()
    if scheme ~= "http" and scheme ~= "https" then
-      error("s3: endpoint must use http or https", 3)
+      error(who .. ": endpoint must use http or https", 3)
    end
    -- curl leaves out the default port in the Host header
    authority = authority:lower()
@@ -250,19 +268,28 @@ Backend.__index = Backend
 -- The URL style defaults to `"vhost"` for AWS and to `"path"` for an
 -- `endpoint`. A bucket with a dot in its name always uses `"path"` on
 -- HTTPS, since its host name would not match the certificate.
+--
+-- A derived backend passes `flavor` (see `flavor`) and always a
+-- `cfg`; the environment variables are those of AWS only.
 -- @tab[opt] cfg credentials and settings
 -- @tab[opt] opts `proxy`, `timeout` and `retries` for `http.new`
+-- @tab[opt] flavor for derived backends only, default `M.flavor`
 -- @treturn ?tab the backend object
 -- @treturn ?string message, when the environment has no credentials
 -- @treturn ?tab info
-function M.new(cfg, opts)
+function M.new(cfg, opts, flavor)
+   flavor = flavor or M.flavor
+   local who = flavor.provider
    if cfg ~= nil and type(cfg) ~= "table" then
-      error("s3: cfg must be a table", 2)
+      error(who .. ": cfg must be a table", 2)
    end
    if opts ~= nil and type(opts) ~= "table" then
-      error("s3: opts must be a table", 2)
+      error(who .. ": opts must be a table", 2)
    end
    if cfg == nil then
+      if flavor ~= M.flavor then
+         error(who .. ": a derived backend must pass cfg", 2)
+      end
       cfg = fromEnvironment()
       if not cfg.keyId or not cfg.secret then
          return errors.fail("s3: AWS_ACCESS_KEY_ID and "
@@ -271,25 +298,26 @@ function M.new(cfg, opts)
                               code = "NoCredentials" })
       end
    end
-   checkField(cfg, "keyId", true)
-   checkField(cfg, "secret", true)
-   checkField(cfg, "sessionToken")
-   checkField(cfg, "region")
-   checkField(cfg, "endpoint")
+   checkField(who, cfg, "keyId", true)
+   checkField(who, cfg, "secret", true)
+   checkField(who, cfg, "sessionToken")
+   checkField(who, cfg, "region")
+   checkField(who, cfg, "endpoint")
    if cfg.urlStyle ~= nil and cfg.urlStyle ~= "vhost"
       and cfg.urlStyle ~= "path" then
-      error("s3: cfg.urlStyle must be \"vhost\" or \"path\"", 2)
+      error(who .. ": cfg.urlStyle must be \"vhost\" or \"path\"", 2)
    end
    opts = opts or {}
 
    local b = setmetatable({}, Backend)
-   b.provider = "s3"
+   b.provider = who
+   b.flavor = flavor
    b.limits = util.copy(M.limits)
    b.cred = { keyId = cfg.keyId, secret = cfg.secret,
               sessionToken = cfg.sessionToken,
               region = cfg.region or "us-east-1" }
    if cfg.endpoint then
-      b.scheme, b.host, b.basePath = parseEndpoint(cfg.endpoint)
+      b.scheme, b.host, b.basePath = parseEndpoint(who, cfg.endpoint)
       b.urlStyle = cfg.urlStyle or "path"
       b.aws = false
    else
@@ -301,20 +329,20 @@ function M.new(cfg, opts)
    b.masker = errors.newMasker()
    b.masker:add(cfg.secret)
    b.masker:add(cfg.sessionToken)
-   b.http = http.new({ provider = "s3", proxy = opts.proxy,
+   b.http = http.new({ provider = who, proxy = opts.proxy,
                        timeout = opts.timeout, retries = opts.retries })
    return b
 end
 
-local function checkBucket(bucket)
+local function checkBucket(self, bucket)
    if type(bucket) ~= "string" or bucket == "" then
-      error("s3: bucket must be a non-empty string", 3)
+      error(self.provider .. ": bucket must be a non-empty string", 3)
    end
 end
 
-local function checkKey(key)
+local function checkKey(self, key)
    if type(key) ~= "string" or key == "" then
-      error("s3: key must be a non-empty string", 3)
+      error(self.provider .. ": key must be a non-empty string", 3)
    end
 end
 
@@ -332,9 +360,16 @@ function Backend:locate(bucket, key)
       self.basePath .. "/" .. util.uriEncode(bucket) .. objPath
 end
 
+-- the request id of a response, from the first header the flavor names
+function Backend:requestIdOf(headers)
+   for _, name in ipairs(self.flavor.requestIdHeaders) do
+      if headers[name] then return headers[name] end
+   end
+end
+
 -- a failure with masked message
 function Backend:fail(msg, t)
-   t.provider = "s3"
+   t.provider = self.provider
    return errors.fail(self.masker:mask(msg), t)
 end
 
@@ -344,9 +379,9 @@ function Backend:failure(status, headers, body, where)
    local code, message = xml.errorOf(body)
    local doc = type(body) == "string" and body ~= "" and xml.parse(body)
       or nil
-   local requestId = headers["x-amz-request-id"]
+   local requestId = self:requestIdOf(headers)
       or (doc and xml.text(doc, "Error/RequestId"))
-   local kind = code and kindOfCode[code]
+   local kind = code and self.flavor.kindOfCode[code]
    if not kind then
       kind = status >= 300 and errors.kindOfStatus(status) or "Server"
    end
@@ -388,7 +423,7 @@ function Backend:call(r)
          idempotent = r.idempotent,
    })
    if not status then
-      body.provider = body.provider or "s3"
+      body.provider = body.provider or self.provider
       return nil, self.masker:mask(h), body
    end
    if status < 200 or status >= 300 then
@@ -410,10 +445,10 @@ function Backend:callXml(r, top)
    end
    local node = doc and xml.find(doc, top)
    if not node then
-      return self:fail("s3: unexpected response, no " .. top,
+      return self:fail(self.provider .. ": unexpected response, no " .. top,
                        { kind = "Server", code = "BadResponse",
                          status = status,
-                         requestId = h["x-amz-request-id"] })
+                         requestId = self:requestIdOf(h) })
    end
    return node, h
 end
@@ -424,12 +459,12 @@ local function unquote(etag)
 end
 
 -- headers of contentType and metadata
-local function objectHeaders(o)
+local function objectHeaders(self, o)
    local headers = {
       ["Content-Type"] = o.contentType or "application/octet-stream",
    }
    if o.metadata ~= nil and type(o.metadata) ~= "table" then
-      error("s3: metadata must be a table", 3)
+      error(self.provider .. ": metadata must be a table", 3)
    end
    for k, v in pairs(o.metadata or {}) do
       headers["x-amz-meta-" .. tostring(k):lower()] = tostring(v)
@@ -441,11 +476,12 @@ local function canRewind(src)
    return type(src) == "string" or type(src.rewind) == "function"
 end
 
-local function checkSource(src)
+local function checkSource(self, src)
    if type(src) == "string" then return end
    if type(src) ~= "table" or type(src.read) ~= "function"
       or type(src.size) ~= "number" then
-      error("s3: source must be a string or have read() and size", 3)
+      error(self.provider
+               .. ": source must be a string or have read() and size", 3)
    end
 end
 
@@ -456,15 +492,18 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:head(bucket, key)
-   checkBucket(bucket)
-   checkKey(key)
+   checkBucket(self, bucket)
+   checkKey(self, key)
    local status, h, info = self:call({ method = "HEAD", bucket = bucket,
                                        key = key, idempotent = true })
    if not status then return nil, h, info end
    local metadata = {}
    for k, v in pairs(h) do
-      local name = k:match("^x%-amz%-meta%-(.+)$")
-      if name then metadata[name] = v end
+      for _, p in ipairs(self.flavor.metaPrefixes) do
+         if #k > #p and k:sub(1, #p) == p then
+            metadata[k:sub(#p + 1)] = v
+         end
+      end
    end
    return {
       size = tonumber(h["content-length"]),
@@ -484,8 +523,8 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:get(bucket, key, o)
-   checkBucket(bucket)
-   checkKey(key)
+   checkBucket(self, bucket)
+   checkKey(self, key)
    o = o or {}
    local headers = {}
    if o.range ~= nil then
@@ -493,7 +532,8 @@ function Backend:get(bucket, key, o)
       if math.type(first) ~= "integer" or first < 0
          or (last ~= nil and (math.type(last) ~= "integer"
                               or last < first)) then
-         error("s3: range must be {first[, last]} with 0 <= first "
+         error(self.provider
+                  .. ": range must be {first[, last]} with 0 <= first "
                   .. "<= last", 2)
       end
       headers["Range"] = "bytes=" .. first .. "-" .. (last or "")
@@ -515,12 +555,12 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:put(bucket, key, src, o)
-   checkBucket(bucket)
-   checkKey(key)
-   checkSource(src)
+   checkBucket(self, bucket)
+   checkKey(self, key)
+   checkSource(self, src)
    o = o or {}
    local r = { method = "PUT", bucket = bucket, key = key,
-               headers = objectHeaders(o), progress = o.progress,
+               headers = objectHeaders(self, o), progress = o.progress,
                idempotent = canRewind(src) }
    if type(src) == "string" then r.body = src else r.source = src end
    local status, h, info = self:call(r)
@@ -535,8 +575,8 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:delete(bucket, key)
-   checkBucket(bucket)
-   checkKey(key)
+   checkBucket(self, bucket)
+   checkKey(self, key)
    local status, msg, info = self:call({ method = "DELETE",
                                          bucket = bucket, key = key,
                                          idempotent = true })
@@ -562,14 +602,14 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:list(bucket, prefix, o)
-   checkBucket(bucket)
+   checkBucket(self, bucket)
    o = o or {}
    local query = { ["list-type"] = "2", ["encoding-type"] = "url" }
    if prefix and prefix ~= "" then query.prefix = prefix end
    if o.delimiter then query.delimiter = o.delimiter end
    if o.maxKeys then
       if math.type(o.maxKeys) ~= "integer" or o.maxKeys < 1 then
-         error("s3: maxKeys must be a positive integer", 2)
+         error(self.provider .. ": maxKeys must be a positive integer", 2)
       end
       query["max-keys"] = tostring(o.maxKeys)
    end
@@ -611,10 +651,10 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:copy(sb, sk, db, dk)
-   checkBucket(sb)
-   checkKey(sk)
-   checkBucket(db)
-   checkKey(dk)
+   checkBucket(self, sb)
+   checkKey(self, sk)
+   checkBucket(self, db)
+   checkKey(self, dk)
    local res, msg, info = self:callXml({
          method = "PUT", bucket = db, key = dk, idempotent = true,
          headers = { ["x-amz-copy-source"] = "/" .. util.uriEncode(sb)
@@ -632,26 +672,26 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:mpCreate(bucket, key, o)
-   checkBucket(bucket)
-   checkKey(key)
+   checkBucket(self, bucket)
+   checkKey(self, key)
    o = o or {}
    local res, msg, info = self:callXml({
          method = "POST", bucket = bucket, key = key,
-         query = { uploads = true }, headers = objectHeaders(o) },
+         query = { uploads = true }, headers = objectHeaders(self, o) },
       "InitiateMultipartUploadResult")
    if not res then return nil, msg, info end
    local id = xml.text(res, "UploadId")
    if not id or id == "" then
-      return self:fail("s3: no UploadId in the response",
+      return self:fail(self.provider .. ": no UploadId in the response",
                        { kind = "Server", code = "BadResponse" })
    end
    return { bucket = bucket, key = key, id = id, etags = {} }
 end
 
-local function checkHandle(h)
+local function checkHandle(self, h)
    if type(h) ~= "table" or type(h.id) ~= "string"
       or type(h.etags) ~= "table" then
-      error("s3: not an upload handle", 3)
+      error(self.provider .. ": not an upload handle", 3)
    end
 end
 
@@ -664,12 +704,12 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:mpPart(h, n, src, progress)
-   checkHandle(h)
+   checkHandle(self, h)
    if math.type(n) ~= "integer" or n < 1 or n > self.limits.maxParts then
-      error("s3: part number must be an integer from 1 to "
+      error(self.provider .. ": part number must be an integer from 1 to "
                .. self.limits.maxParts, 2)
    end
-   checkSource(src)
+   checkSource(self, src)
    local r = { method = "PUT", bucket = h.bucket, key = h.key,
                query = { partNumber = tostring(n), uploadId = h.id },
                progress = progress, idempotent = canRewind(src) }
@@ -686,7 +726,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:mpComplete(h)
-   checkHandle(h)
+   checkHandle(self, h)
    local numbers = {}
    for n in pairs(h.etags) do numbers[#numbers + 1] = n end
    table.sort(numbers)
@@ -714,7 +754,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:mpAbort(h)
-   checkHandle(h)
+   checkHandle(self, h)
    local msg, info
    for _ = 1, 3 do
       local status
@@ -733,7 +773,8 @@ function Backend:mpAbort(h)
          return nil, msg, info
       end
    end
-   return self:fail("s3: the upload " .. h.id .. " is still open",
+   return self:fail(self.provider .. ": the upload " .. h.id
+                       .. " is still open",
                     { kind = "Conflict", code = "UploadStillOpen" })
 end
 
@@ -744,18 +785,19 @@ end
 -- `method` (`"GET"` or `"PUT"`)
 -- @treturn string the URL
 function Backend:presign(bucket, key, o)
-   checkBucket(bucket)
-   checkKey(key)
+   checkBucket(self, bucket)
+   checkKey(self, key)
    o = o or {}
    local expires = o.expires or 3600
    if math.type(expires) ~= "integer" or expires < 1
       or expires > M.maxExpires then
-      error("s3: expires must be an integer from 1 to " .. M.maxExpires,
+      error(self.provider .. ": expires must be an integer from 1 to "
+               .. M.maxExpires,
             2)
    end
    local method = o.method or "GET"
    if method ~= "GET" and method ~= "PUT" then
-      error("s3: method must be \"GET\" or \"PUT\"", 2)
+      error(self.provider .. ": method must be \"GET\" or \"PUT\"", 2)
    end
    local base, host, path = self:locate(bucket, key)
    return M.presignUrl(self.cred, method, base, host, path, expires,
