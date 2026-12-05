@@ -227,16 +227,20 @@ function Fs:exists(uri)
       if st then return true end
       if info.kind ~= "NotFound" then return nil, msg, info end
    end
-   local r, msg, info = b:list(bucket, dirPrefix(key), { maxKeys = 1 })
+   local r, msg, info = b:list(bucket, dirPrefix(key),
+                               { delimiter = "/", maxKeys = 1 })
    if not r then
       if info.kind == "NotFound" then return false end
       return nil, msg, info
    end
-   return #(r.items or {}) > 0 or #(r.prefixes or {}) > 0
+   -- a page may be empty when the backend filtered out real folders
+   -- (Azure with hierarchical namespace); more pages still mean entries
+   return #(r.items or {}) > 0 or #(r.prefixes or {}) > 0 or r.next ~= nil
 end
 
 --- Attributes of an object, named as in `lfs.attributes`.
--- A prefix with objects below it gives `mode = "directory"`.
+-- A prefix with objects below it, or a real folder of a storage with
+-- a hierarchical namespace, gives `mode = "directory"`.
 -- @string uri
 -- @treturn ?tab `{size, modification, mode, etag, contentType,
 -- metadata}`; `modification` is UTC seconds as from `os.time()`
@@ -248,6 +252,10 @@ function Fs:stat(uri)
    if not isDirKey(key) then
       local st
       st, msg, info = b:head(bucket, key)
+      if st and st.directory then
+         return { size = 0, modification = st.modification,
+                  mode = "directory", metadata = {} }
+      end
       if st then
          return {
             size = st.size, modification = st.modification, mode = "file",
@@ -257,9 +265,11 @@ function Fs:stat(uri)
       end
       if info.kind ~= "NotFound" then return nil, msg, info end
    end
-   local r, lmsg, linfo = b:list(bucket, dirPrefix(key), { maxKeys = 1 })
+   local r, lmsg, linfo = b:list(bucket, dirPrefix(key),
+                                 { delimiter = "/", maxKeys = 1 })
    if not r then return nil, lmsg, linfo end
-   if #(r.items or {}) > 0 or #(r.prefixes or {}) > 0 or key == "" then
+   if #(r.items or {}) > 0 or #(r.prefixes or {}) > 0 or r.next
+      or key == "" then
       return { size = 0, mode = "directory", metadata = {} }
    end
    if msg then return nil, msg, info end
@@ -629,21 +639,30 @@ function Fs:rm(uri, opts)
    if isDirKey(key) and not opts.recursive then
       error("rm: '" .. uri .. "' is a directory; pass recursive = true", 2)
    end
+   if opts.recursive then
+      -- children first: a real folder can only go once it is empty
+      local ok, msg, info
+      if b.deleteTree then
+         ok, msg, info = b:deleteTree(bucket, dirPrefix(key))
+      else
+         local keys = {}
+         ok, msg, info = listAll(b, bucket, dirPrefix(key), nil,
+                                 function(item)
+                                    keys[#keys + 1] = item.key
+         end)
+         if ok then
+            table.sort(keys, function(x, y) return x > y end)
+            for _, k in ipairs(keys) do
+               ok, msg, info = b:delete(bucket, k)
+               if not ok then break end
+            end
+         end
+      end
+      if not ok then return nil, msg, info end
+   end
    if not isDirKey(key) then
       local ok, msg, info = b:delete(bucket, key)
       if not ok then return nil, msg, info end
-   end
-   if opts.recursive then
-      local keys = {}
-      local ok, msg, info = listAll(b, bucket, dirPrefix(key), nil,
-                                    function(item)
-                                       keys[#keys + 1] = item.key
-      end)
-      if not ok then return nil, msg, info end
-      for _, k in ipairs(keys) do
-         local dok, dmsg, dinfo = b:delete(bucket, k)
-         if not dok then return nil, dmsg, dinfo end
-      end
    end
    return true
 end

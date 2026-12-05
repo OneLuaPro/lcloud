@@ -5,7 +5,9 @@
 -- cfg fields: `provider` (default `"memory"`), `buckets` (list of
 -- bucket names), `limits` (overrides), `presign` (true: return a fake
 -- URL instead of `NotSupported`), `store` (share objects between
--- instances).
+-- instances), `folders` (behave like Azure with a hierarchical
+-- namespace: parents become real folders), `deleteTree` (offer the
+-- optional `deleteTree` method).
 -- @module spec.support.memory
 
 local crypto = require "lcloud.core.crypto"
@@ -30,6 +32,8 @@ function M.new(cfg)
    }
    for k, v in pairs(cfg.limits or {}) do b.limits[k] = v end
    b.presignable = cfg.presign
+   b.folders = cfg.folders
+   if cfg.deleteTree then b.deleteTree = Backend.removeTree end
    b.calls = {}
    return b
 end
@@ -83,6 +87,10 @@ function Backend:head(bucket, key)
    if not o then
       return self:fail("NotFound", "NoSuchKey", "not found: " .. key, 404)
    end
+   if o.folder then
+      return { size = 0, modification = o.modification, etag = o.etag,
+               metadata = {}, directory = true }
+   end
    return { size = #o.data, modification = o.modification, etag = o.etag,
             contentType = o.contentType, metadata = lowerKeys(o.metadata) }
 end
@@ -117,6 +125,18 @@ function Backend:store1(bucket, key, data, o)
    local objects, msg, info = self:bucketOf(bucket)
    if not objects then return nil, msg, info end
    local etag = crypto.hex(crypto.md5(data))
+   if self.folders then
+      local pos = 1
+      while true do
+         local slash = key:find("/", pos, true)
+         if not slash then break end
+         local dir = key:sub(1, slash - 1)
+         objects[dir] = objects[dir] or { data = "", etag = "folder",
+                                          modification = os.time(),
+                                          folder = true, metadata = {} }
+         pos = slash + 1
+      end
+   end
    objects[key] = { data = data, etag = etag, modification = os.time(),
                     contentType = o.contentType
                        or "application/octet-stream",
@@ -136,7 +156,33 @@ function Backend:delete(bucket, key)
    self:record("delete")
    local objects, msg, info = self:bucketOf(bucket)
    if not objects then return nil, msg, info end
+   if objects[key] and objects[key].folder then
+      for k in pairs(objects) do
+         if k:sub(1, #key + 1) == key .. "/" then
+            return self:fail("Conflict", "DirectoryIsNotEmpty",
+                             "directory not empty: " .. key, 409)
+         end
+      end
+   end
    objects[key] = nil
+   return true
+end
+
+-- the optional deleteTree method: everything below prefix, real folders
+-- included, children first
+function Backend:removeTree(bucket, prefix)
+   self:record("deleteTree")
+   local objects, msg, info = self:bucketOf(bucket)
+   if not objects then return nil, msg, info end
+   local keys = {}
+   for k in pairs(objects) do
+      if k:sub(1, #prefix) == prefix then keys[#keys + 1] = k end
+   end
+   table.sort(keys, function(x, y) return x > y end)
+   for _, k in ipairs(keys) do
+      local ok, dmsg, dinfo = self:delete(bucket, k)
+      if not ok then return nil, dmsg, dinfo end
+   end
    return true
 end
 
@@ -174,7 +220,7 @@ function Backend:list(bucket, prefix, o)
       local e = entries[i]
       if e.prefix then
          r.prefixes[#r.prefixes + 1] = e.prefix
-      else
+      elseif not objects[e.key].folder then
          local obj = objects[e.key]
          r.items[#r.items + 1] = { key = e.key, size = #obj.data,
                                    modification = obj.modification,
