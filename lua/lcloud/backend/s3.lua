@@ -84,8 +84,8 @@ local kindOfCode = {
    ThrottlingException = "Throttled",
    RequestLimitExceeded = "Throttled",
    TooManyRequests = "Throttled",
+   ServiceUnavailable = "Throttled",
    InternalError = "Server",
-   ServiceUnavailable = "Server",
    RequestTimeout = "Timeout",
 }
 
