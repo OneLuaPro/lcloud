@@ -600,7 +600,7 @@ for _, name in ipairs(args.scenario) do
    wanted[name], selected = true, true
 end
 
-print("lcloud " .. tostring(lcloud._VERSION) .. ", S3 live test")
+print(tostring(lcloud._VERSION) .. ", S3 live test")
 local ready = true
 if not (var("AWS_ACCESS_KEY_ID") and var("AWS_SECRET_ACCESS_KEY")) then
    check("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set", false)
