@@ -539,10 +539,35 @@ function scenarios.api()
             or why(msg, inf))
    local p = fs:path(base) / "sub" / "copy.txt"
    check("api: CloudPath reads", p:read() == "written")
+   st, msg, inf = fs:stat(base .. "sub")
+   check("api: stat of a folder says directory",
+         st and st.mode == "directory",
+         st and ("mode " .. tostring(st.mode)) or why(msg, inf))
+   list, msg, inf = fs:ls(base, { recursive = true })
+   names = {}
+   local folderAsFile = false
+   for _, e in ipairs(list or {}) do
+      names[#names + 1] = e.name
+      if e.mode == "file" and (e.key:match("/sub$") or e.size == 0) then
+         folderAsFile = true
+      end
+   end
+   check("api: ls recursive shows files only, no folders",
+         list and #list == 3 and not folderAsFile,
+         list and table.concat(names, ",") or why(msg, inf))
    r, msg, inf = fs:rm(base, { recursive = true })
    check("api: rm recursive", r, why(msg, inf))
    list = fs:ls(base, { recursive = true })
    check("api: nothing is left", list and #list == 0)
+   -- on an account with a hierarchical namespace, the folders sub and
+   -- api must be gone too
+   local b = withKey()
+   for _, dir in ipairs({ k("api/sub"), k("api") }) do
+      local hst, hmsg, hinf = b:head(CONTAINER, dir)
+      check("api: no empty folder " .. dir .. " is left",
+            hst == nil and hinf and hinf.kind == "NotFound",
+            hst and "still there" or why(hmsg, hinf))
+   end
 end
 
 function scenarios.large()
@@ -599,19 +624,40 @@ for _, s in ipairs(SCENARIO_LIST) do
    end
 end
 
--- remove the test objects with whatever credentials there are
+-- remove the test objects with whatever credentials there are; on an
+-- account with a hierarchical namespace, folders are entries of their
+-- own that can only go once empty, so the deepest names go first
 if not args.keep then
    local b = CS and withKey() or (hasSp and withSp())
-   if b then
-      local left, token = 0, nil
+   if b and b.deleteTree then
+      local ok, msg, inf = b:deleteTree(CONTAINER, PREFIX)
+      check("clean up below " .. PREFIX .. " with deleteTree", ok,
+            why(msg, inf))
+      local st = b:head(CONTAINER, PREFIX:sub(1, -2))
+      check("no folder " .. PREFIX:sub(1, -2) .. " is left",
+            not (st and st.directory))
+   elseif b then
+      local keys, token = {}, nil
       repeat
          local r = b:list(CONTAINER, PREFIX, { token = token })
          if not r then break end
-         for _, item in ipairs(r.items) do
-            if not b:delete(CONTAINER, item.key) then left = left + 1 end
-         end
+         for _, item in ipairs(r.items) do keys[#keys + 1] = item.key end
          token = r.next
       until not token
+      table.sort(keys, function(x, y)
+                    local dx = select(2, x:gsub("/", ""))
+                    local dy = select(2, y:gsub("/", ""))
+                    if dx ~= dy then return dx > dy end
+                    return x > y
+      end)
+      local left = 0
+      for _, key in ipairs(keys) do
+         local ok, msg, inf = b:delete(CONTAINER, key)
+         if not ok then
+            left = left + 1
+            info("cannot delete " .. key .. ": " .. why(msg, inf))
+         end
+      end
       check("clean up below " .. PREFIX, left == 0, left .. " left")
    end
 end
