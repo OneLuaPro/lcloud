@@ -343,6 +343,7 @@ end
 function Backend:failure(status, headers, body, where)
    local code, message = xml.errorOf(body)
    local doc = type(body) == "string" and body ~= "" and xml.parse(body)
+      or nil
    local requestId = headers["x-amz-request-id"]
       or (doc and xml.text(doc, "Error/RequestId"))
    local kind = code and kindOfCode[code]
