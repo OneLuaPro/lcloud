@@ -22,15 +22,15 @@
 -- `presign`, `multipart`, `copy`).
 -- @module spec.contract
 
-local busted = require "busted"
-local assert = require "luassert"
+local busted = require("busted")
+local assert = require("luassert")
 local describe, it, pending = busted.describe, busted.it, busted.pending
 local setup, teardown = busted.setup, busted.teardown
 
-local crypto = require "lcloud.core.crypto"
-local http = require "lcloud.core.http"
-local stream = require "lcloud.core.stream"
-local errors = require "lcloud.core.errors"
+local crypto = require("lcloud.core.crypto")
+local http = require("lcloud.core.http")
+local stream = require("lcloud.core.stream")
+local errors = require("lcloud.core.errors")
 
 -- check the shape of a failure
 local function assertFailure(provider, kind, r, msg, info)

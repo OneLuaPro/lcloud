@@ -4,7 +4,7 @@
 -- into text. Internal module.
 -- @module lcloud.core.crypto
 
-local openssl = require "openssl"
+local openssl = require("openssl")
 
 local M = {}
 

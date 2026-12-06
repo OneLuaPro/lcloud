@@ -25,9 +25,9 @@
 -- Internal module.
 -- @module lcloud.backend.gcs
 
-local errors = require "lcloud.core.errors"
-local util = require "lcloud.core.util"
-local s3 = require "lcloud.backend.s3"
+local errors = require("lcloud.core.errors")
+local util = require("lcloud.core.util")
+local s3 = require("lcloud.backend.s3")
 
 local M = {}
 

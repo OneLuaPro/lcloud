@@ -1,4 +1,5 @@
-# Build the LDoc reference and publish it on GitHub Pages.
+# Build the LDoc documentation (doc/ldoc/config.ld) and publish it on
+# GitHub Pages.
 #
 # Pull requests only build it (and fail on any LDoc warning); a push to
 # master also deploys it. Needs Settings > Pages > Source "GitHub
@@ -18,21 +19,53 @@ concurrency:
   group: pages-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # lunarmodules/LDoc, pinned as in LuaSQL: newer than the LuaRocks
+  # package 1.5.0 (ldoc/markup.lua: fix #405 for multiline markdown,
+  # Lua 5.5).
+  LDOC_COMMIT: e1dff24e1c519c96bbf95647c9aeac2dfb3b9ae0
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Install LDoc
+        with:
+          persist-credentials: false
+
+      # Lua 5.4 with Penlight and LuaFileSystem from Ubuntu. No package
+      # "markdown": LDoc then uses its built-in markdown, as a local
+      # build does.
+      - name: Install Lua, Penlight and LuaFileSystem
         run: |
           sudo apt-get update
-          sudo apt-get install -y lua-ldoc lua-markdown
-      - name: Build reference
-        run: ldoc --fatalwarnings .
+          sudo apt-get install -y --no-install-recommends \
+            lua5.4 lua-penlight lua-filesystem
+
+      - name: Get LDoc
+        run: |
+          git init -q "$RUNNER_TEMP/ldoc"
+          cd "$RUNNER_TEMP/ldoc"
+          git fetch -q --depth 1 https://github.com/lunarmodules/LDoc.git \
+            "$LDOC_COMMIT"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='LDoc %H %cs'
+
+      - name: Build the documentation
+        shell: bash
+        run: |
+          L="$RUNNER_TEMP/ldoc"
+          export LUA_PATH="$L/?.lua;$L/?/init.lua;;"
+          lua5.4 "$L/ldoc.lua" --fatalwarnings \
+            -c doc/ldoc/config.ld -d "$GITHUB_WORKSPACE/_site" . \
+            | tee "$RUNNER_TEMP/ldoc.log"
+          grep -q 'format: using built-in markdown' "$RUNNER_TEMP/ldoc.log"
+          test -f _site/index.html
+
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'
         with:
-          path: doc/ldoc
+          path: _site
 
   deploy:
     if: github.event_name != 'pull_request'

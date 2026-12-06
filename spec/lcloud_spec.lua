@@ -1,7 +1,7 @@
 -- The public API against the in-memory backend.
 
-local lcloud = require "lcloud"
-local memory = require "spec.support.memory"
+local lcloud = require("lcloud")
+local memory = require("spec.support.memory")
 
 -- register the in-memory backend under two providers, to test copies
 -- across providers
@@ -10,7 +10,7 @@ lcloud.backends.memory2 = "spec.support.memory"
 lcloud.schemes.mem = "memory"
 lcloud.schemes.mem2 = "memory2"
 
-local files = require "spec.support.files"
+local files = require("spec.support.files")
 local tmpFile, readFile = files.tmpFile, files.readFile
 
 describe("lcloud", function()

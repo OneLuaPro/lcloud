@@ -1,4 +1,4 @@
-local util = require "lcloud.core.util"
+local util = require("lcloud.core.util")
 
 describe("core.util", function()
    it("encodes URIs as AWS and Azure sign them", function()

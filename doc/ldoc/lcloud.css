@@ -1,0 +1,199 @@
+/* lcloud documentation: additions to the LDoc style "pale" (taken from
+   the LuaSQL documentation) */
+
+/* base layout */
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+        Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+    color: #24292e;
+    background-color: #f6f8fa;
+    margin: 0;
+    padding: 20px 40px 40px 40px;
+}
+
+#container {
+    max-width: 1400px;
+    margin: 0 auto;
+    background-color: #ffffff;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+}
+
+#main {
+    background-color: transparent;
+}
+
+/* header */
+#product {
+    border-bottom: 2px solid #0969da;
+    background-color: transparent;
+}
+
+#product_name_big {
+    color: #24292e;
+}
+
+/* navigation */
+#navigation {
+    width: 15em;
+    background-color: #f6f8fa;
+    border-right: 1px solid #d0d7de;
+    font-size: 0.95em;
+}
+
+#navigation h1 {
+    background-color: transparent;
+    color: #24292e;
+    border-bottom: 2px solid #0969da;
+    padding: 0.4em 0.6em;
+}
+
+#navigation h2 {
+    background-color: transparent;
+    color: #57606a;
+    font-size: 0.85em;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    border-bottom: 1px solid #d0d7de;
+    padding: 0.3em 0.6em;
+}
+
+#navigation ul {
+    padding-left: 0.6em;
+}
+
+#navigation li {
+    padding: 2px 0;
+}
+
+/* content */
+#content {
+    margin-left: 15em;
+    width: auto;
+    max-width: 960px;
+    padding: 1em 40px 2em 40px;
+    border-left: none;
+}
+
+/* paragraphs and list items in the same size as the body text (the style
+   "pale" gives p 0.95em and a line height of 1.2em, list items the size of
+   the body) */
+#content p, #content li {
+    font-size: 1em;
+    line-height: 1.5;
+}
+
+/* typography */
+h1, h2, h3, h4 {
+    margin-top: 24px;
+    margin-bottom: 16px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: #24292e;
+}
+
+#content h1, #content h2 {
+    border-bottom: 1px solid #eaecef;
+    padding-bottom: 0.3em;
+}
+
+#content h1 { font-size: 2em; }
+#content h2 { font-size: 1.5em; }
+#content h3 { font-size: 1.2em; }
+
+/* links */
+a { color: #0366d6; text-decoration: none; }
+a:hover { text-decoration: underline; }
+a:visited { color: #0366d6; }
+
+/* code */
+code, tt {
+    padding: 0.2em 0.4em;
+    margin: 0;
+    font-size: 85%;
+    background-color: rgba(27, 31, 35, 0.05);
+    border-radius: 3px;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        monospace;
+}
+
+pre {
+    background-color: #f6f8fa;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    padding: 12px 16px;
+    overflow-x: auto;
+    font-size: 85%;
+    line-height: 1.45;
+}
+
+pre code, pre tt {
+    background-color: transparent;
+    padding: 0;
+    font-size: 100%;
+}
+
+/* tables of the manual, as on GitHub, over the whole width of the text */
+#content table {
+    border-collapse: collapse;
+    margin: 16px 0;
+    width: 100%;
+}
+
+#content table th,
+#content table td {
+    border: 1px solid #d0d7de;
+    padding: 6px 13px;
+    vertical-align: top;
+}
+
+#content table th {
+    background-color: #f6f8fa;
+    font-weight: 600;
+}
+
+/* summary lists of functions and modules */
+table.function_list,
+table.module_list {
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+}
+
+table.function_list td,
+table.module_list td {
+    border: 1px solid #d0d7de;
+}
+
+table.function_list td.name,
+table.module_list td.name {
+    background-color: #f6f8fa;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        monospace;
+    font-size: 0.9em;
+}
+
+/* details of a function */
+dl.function dt {
+    border-top: 1px solid #d0d7de;
+    padding-top: 1em;
+    margin-top: 1em;
+}
+
+dl.function dt a {
+    color: #0969da;
+}
+
+h3 {
+    color: #57606a;
+    font-size: 0.95em;
+}
+
+/* footer */
+#about {
+    border-top: 1px solid #d0d7de;
+    color: #57606a;
+    font-size: 0.85em;
+    padding: 10px 40px;
+}

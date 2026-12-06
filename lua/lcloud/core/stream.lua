@@ -12,9 +12,9 @@
 -- Internal module.
 -- @module lcloud.core.stream
 
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local util = require "lcloud.core.util"
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local util = require("lcloud.core.util")
 
 local M = {}
 

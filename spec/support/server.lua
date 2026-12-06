@@ -11,7 +11,7 @@
 --   /stall           promises 10 bytes, sends 3, then nothing
 --   /quit            200, then the server stops
 
-local uv = require "luv"
+local uv = require("luv")
 
 local server = uv.new_tcp()
 assert(server:bind("127.0.0.1", 0))

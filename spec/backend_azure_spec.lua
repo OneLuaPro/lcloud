@@ -30,11 +30,11 @@
 -- 4 MiB up and 2 MiB down and removes its objects below
 -- lcloud_contract/<random>/. tests/live/azure.lua tests more cases.
 
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
-local realHttp = require "lcloud.core.http"
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
+local realHttp = require("lcloud.core.http")
 
 local MODULE = "lcloud.backend.azure"
 

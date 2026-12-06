@@ -28,16 +28,16 @@
 -- An account with a hierarchical namespace (ADLS Gen2) has real
 -- folders. `list` leaves them out, `head` reports one with
 -- `directory = true`, and `deleteTree` removes them with everything
--- below (see "Real folders" in `doc/design.md`).
+-- below (see `doc/ldoc/manual/05-cloud-services.md`).
 --
 -- Internal module; scripts use it through `lcloud`.
 -- @module lcloud.backend.azure
 
-local http = require "lcloud.core.http"
-local errors = require "lcloud.core.errors"
-local crypto = require "lcloud.core.crypto"
-local util = require "lcloud.core.util"
-local xml = require "lcloud.core.xml"
+local http = require("lcloud.core.http")
+local errors = require("lcloud.core.errors")
+local crypto = require("lcloud.core.crypto")
+local util = require("lcloud.core.util")
+local xml = require("lcloud.core.xml")
 
 local M = {}
 
@@ -475,10 +475,10 @@ end
 
 --- The backend object, made by `new`.
 --
--- It has the methods of the backend interface in `doc/design.md` and
--- the table `limits`. Each method returns its result, or
--- `nil, errmsg, info` on a failure of the service; wrong arguments
--- raise an error.
+-- It has the methods of the backend interface
+-- (`doc/ldoc/manual/07-design.md`) and the table `limits`. Each
+-- method returns its result, or `nil, errmsg, info` on a failure of
+-- the service; wrong arguments raise an error.
 -- @type Backend
 
 --- Attributes of a blob.

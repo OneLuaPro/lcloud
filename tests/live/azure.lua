@@ -71,7 +71,7 @@ local function scenarioHelp()
    return table.concat(lines, "\n")
 end
 
-local argparse = require "argparse"
+local argparse = require("argparse")
 
 local parser = argparse("tests/live/azure.lua",
                         "Live test of the Azure backend of lcloud")
@@ -84,12 +84,12 @@ parser:option("--size-mb", "Size of the file of scenario large in MiB")
 parser:flag("--keep", "Keep the test objects in the container")
 local args = parser:parse()
 
-local lcloud = require "lcloud"
-local azure = require "lcloud.backend.azure"
-local crypto = require "lcloud.core.crypto"
-local http = require "lcloud.core.http"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
+local lcloud = require("lcloud")
+local azure = require("lcloud.backend.azure")
+local crypto = require("lcloud.core.crypto")
+local http = require("lcloud.core.http")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
 
 ----------------------------------------------------------------------
 -- helpers

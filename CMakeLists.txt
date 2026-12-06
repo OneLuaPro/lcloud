@@ -19,9 +19,10 @@
 # linked (just files to be installed properly), so the mention of
 # architecture or config is somewhat arbitrary.
 #
-# If the HTML reference was generated beforehand (run "ldoc ." in the
-# repository root, output goes to doc/ldoc), it is installed along with the
-# other documentation.
+# The documentation is generated with LDoc during the build (option
+# LCLOUD_BUILD_DOC, default ON) and installed along with README and LICENSE.
+# Without ldoc it is skipped with a warning; switch it off with
+# cmake .. -G "Visual Studio 17 2022" -A x64 -DLCLOUD_BUILD_DOC=OFF
 
 # ------------------------------------------------------------------------------
 # General definitions
@@ -61,8 +62,7 @@ project(lcloud C)
 # ------------------------------------------------------------------------------
 # Other settings
 set(CMAKE_VERBOSE_MAKEFILE OFF)
-# lcloud has nothing to build, only some files to install
-set(CMAKE_SKIP_INSTALL_ALL_DEPENDENCY TRUE)
+# lcloud has nothing to compile; the build only generates the documentation
 
 # ------------------------------------------------------------------------------
 # Setup GNU-alike installation directories
@@ -83,6 +83,45 @@ install(DIRECTORY lua/lcloud
   FILES_MATCHING PATTERN "*.lua")
 
 # ------------------------------------------------------------------------------
-# Install docs: README, LICENSE, design notes and, if present, LDoc output
+# Install README and LICENSE
 install(FILES README.md LICENSE DESTINATION ${INSTALL_DOCDIR})
-install(DIRECTORY doc/ DESTINATION ${INSTALL_DOCDIR})
+
+# ------------------------------------------------------------------------------
+# Documentation (LDoc)
+# Generated from the LDoc comments in lua/lcloud and from doc/ldoc (manual,
+# examples, style) into <build>/doc, installed to <prefix>/share/doc/lcloud.
+# Needs ldoc, searched in bin of the install prefix and of the Lua
+# installation, then in PATH; skipped with a warning without.
+option(LCLOUD_BUILD_DOC "Generate the LDoc documentation" ON)
+if(LCLOUD_BUILD_DOC)
+  find_program(LDOC_EXECUTABLE NAMES ldoc ldoc.bat
+    HINTS "${CMAKE_INSTALL_PREFIX}/bin" "${LIBLUA_INSTALLDIR}/bin")
+  if(LDOC_EXECUTABLE)
+    message(STATUS "LDoc                  : ${LDOC_EXECUTABLE}")
+    set(LCLOUD_DOC_DIR "${PROJECT_BINARY_DIR}/doc")
+    file(GLOB_RECURSE LCLOUD_DOC_SOURCES CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/lua/lcloud/*.lua"
+    )
+    file(GLOB LCLOUD_DOC_EXTRA CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/doc/ldoc/*.*"
+      "${CMAKE_CURRENT_SOURCE_DIR}/doc/ldoc/manual/*.md"
+      "${CMAKE_CURRENT_SOURCE_DIR}/doc/ldoc/examples/*.lua"
+    )
+    list(APPEND LCLOUD_DOC_SOURCES ${LCLOUD_DOC_EXTRA})
+    # ldoc reads the configuration, changes to its directory and resolves
+    # the paths in it from there; the output directory is absolute
+    add_custom_command(
+      OUTPUT "${LCLOUD_DOC_DIR}/index.html"
+      COMMAND "${LDOC_EXECUTABLE}" -c doc/ldoc/config.ld
+      -d "${LCLOUD_DOC_DIR}" .
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      DEPENDS ${LCLOUD_DOC_SOURCES}
+      COMMENT "Generating the lcloud documentation with LDoc..."
+      VERBATIM
+    )
+    add_custom_target(lcloud_doc ALL DEPENDS "${LCLOUD_DOC_DIR}/index.html")
+    install(DIRECTORY "${LCLOUD_DOC_DIR}/" DESTINATION ${INSTALL_DOCDIR})
+  else()
+    message(WARNING "ldoc not found: the lcloud documentation is not generated")
+  endif()
+endif()

@@ -1,4 +1,4 @@
-local path = require "lcloud.path"
+local path = require("lcloud.path")
 
 describe("lcloud.path", function()
    it("parses URIs", function()

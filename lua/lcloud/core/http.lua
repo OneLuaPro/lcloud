@@ -12,9 +12,9 @@
 -- Internal module.
 -- @module lcloud.core.http
 
-local cURL = require "cURL.safe"
-local errors = require "lcloud.core.errors"
-local util = require "lcloud.core.util"
+local cURL = require("cURL.safe")
+local errors = require("lcloud.core.errors")
+local util = require("lcloud.core.util")
 
 local M = {}
 

@@ -18,10 +18,10 @@
 -- 5 MB down (about 40 write operations) and removes its objects below
 -- lcloud_contract/<random>/.
 
-local fakeGcs = require "spec.support.fakeGcs"
-local errors = require "lcloud.core.errors"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
+local fakeGcs = require("spec.support.fakeGcs")
+local errors = require("lcloud.core.errors")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
 
 local KEY_ID = "GOOG1ELCLOUDTESTACCESSID0123456789"
 -- with "/" and "+", which must survive signing and masking
@@ -633,7 +633,7 @@ if live and liveBucket then
       provider = "gcs",
       bucket = liveBucket,
       new = function()
-         return (load(require "lcloud.core.http", nil))
+         return (load(require("lcloud.core.http"), nil))
       end,
    })
 else

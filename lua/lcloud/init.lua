@@ -1,7 +1,7 @@
 --- Cloud storage for Lua: AWS S3, Azure Blob Storage and Google Cloud
 -- Storage behind one API.
 --
---     local lcloud = require "lcloud"
+--     local lcloud = require("lcloud")
 --     local fs = lcloud.new({ timeout = 30 })
 --     assert(fs:auth("s3"))       -- credentials from the environment
 --     local ok, err, info = fs:upload("data.csv", "s3://bucket/in/")
@@ -13,21 +13,33 @@
 --
 -- Misuse of the API raises `error()`. A failure of the service, the
 -- network or a local file returns `nil, errmsg, info`; see
--- `lcloud.core.errors` for the `info` table. Scripts test `info.kind`.
+-- @{04-error-handling.md|Error handling} for the `info` table. Scripts
+-- test `info.kind`.
+--
+-- **Options.** Many functions take an optional last argument `opts`:
+-- a table with named fields, listed below as `opts.name`. Every field
+-- has a default, so a field or the whole table can be left out; a
+-- value that is not a table raises an error.
+--
+--     fs:upload("data.csv", "s3://bucket/in/")             -- defaults
+--     fs:upload("data.csv", "s3://bucket/in/", {
+--        contentType = "text/csv",
+--        progress = function(done, total) print(done, total) end,
+--     })
 --
 -- Several accounts of one provider need several `fs` objects, one per
 -- account. `fs:path` wraps a URI in a `lcloud.path.CloudPath`.
 -- @module lcloud
 
-local errors = require "lcloud.core.errors"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
-local pathmod = require "lcloud.path"
+local errors = require("lcloud.core.errors")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
+local pathmod = require("lcloud.path")
 
 local lcloud = {}
 
 --- Version of the module.
-lcloud._VERSION = "lcloud 0.1.0"
+lcloud._VERSION = "lcloud 1.0.0"
 
 --- URI schemes and the provider each one selects.
 -- @table schemes
@@ -142,9 +154,8 @@ end
 --- Set the credentials of a provider.
 --
 -- `cfg` goes unchanged to the backend; its fields are described in
--- `lcloud.backend.s3.new`, `lcloud.backend.azure` and
--- `lcloud.backend.gcs.new`. Without `cfg`, the backend reads the
--- environment variables of the luasql checks:
+-- @{02-credentials.md|Credentials}. Without `cfg`, the backend reads
+-- the environment variables of the luasql checks:
 --
 -- * `s3`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optionally
 --   `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL`

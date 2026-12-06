@@ -79,7 +79,7 @@ local function scenarioHelp()
    return table.concat(lines, "\n")
 end
 
-local argparse = require "argparse"
+local argparse = require("argparse")
 local parser = argparse("s3.lua", "Live test of lcloud against AWS S3.")
    :epilog(scenarioHelp())
 parser:option("--scenario", "Only run the named scenario (repeatable).")
@@ -89,13 +89,13 @@ parser:option("--size-mb", "Size of the file of the scenario large.",
    :convert(tonumber)
 local args = parser:parse()
 
-local lcloud = require "lcloud"
-local s3 = require "lcloud.backend.s3"
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local http = require "lcloud.core.http"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
+local lcloud = require("lcloud")
+local s3 = require("lcloud.backend.s3")
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local http = require("lcloud.core.http")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
 
 ----------------------------------------------------------------------
 -- helpers

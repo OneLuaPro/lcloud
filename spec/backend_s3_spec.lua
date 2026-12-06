@@ -19,11 +19,11 @@
 -- AWS_SESSION_TOKEN. It moves about 11 MB up and 5 MB down and removes
 -- its objects below lcloud_contract/<random>/.
 
-local fakeS3 = require "spec.support.fakeS3"
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local stream = require "lcloud.core.stream"
-local util = require "lcloud.core.util"
+local fakeS3 = require("spec.support.fakeS3")
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local stream = require("lcloud.core.stream")
+local util = require("lcloud.core.util")
 
 local KEY_ID = "AKIDLCLOUDTEST"
 -- with "/" and "+", which must survive signing and masking
@@ -559,7 +559,7 @@ end)
 
 local moto = util.var("LCLOUD_TEST_MOTO")
 if moto then
-   local http = require "lcloud.core.http"
+   local http = require("lcloud.core.http")
    local created
    require("spec.contract")({
       name = "s3 against moto at " .. moto,
@@ -594,7 +594,7 @@ if live and liveBucket then
       provider = "s3",
       bucket = liveBucket,
       new = function()
-         return (load(require "lcloud.core.http", nil))
+         return (load(require("lcloud.core.http"), nil))
       end,
    })
 else

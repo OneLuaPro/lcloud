@@ -22,10 +22,10 @@
 -- Owned by test-aws.
 -- @module spec.support.fakeS3
 
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local util = require "lcloud.core.util"
-local xml = require "lcloud.core.xml"
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local util = require("lcloud.core.util")
+local xml = require("lcloud.core.xml")
 
 local M = {}
 

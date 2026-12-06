@@ -1,6 +1,6 @@
 --- A backend that keeps objects in memory, for the tests of the API
 -- and of the contract itself. It follows the backend interface of
--- `doc/design.md` without any network.
+-- `doc/ldoc/manual/07-design.md` without any network.
 --
 -- cfg fields: `provider` (default `"memory"`), `buckets` (list of
 -- bucket names), `limits` (overrides), `presign` (true: return a fake
@@ -10,8 +10,8 @@
 -- optional `deleteTree` method).
 -- @module spec.support.memory
 
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
 
 local M = {}
 

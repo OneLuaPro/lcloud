@@ -1,4 +1,4 @@
-local crypto = require "lcloud.core.crypto"
+local crypto = require("lcloud.core.crypto")
 
 describe("core.crypto", function()
    it("hashes", function()

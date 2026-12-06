@@ -1,5 +1,5 @@
-local crypto = require "lcloud.core.crypto"
-local stream = require "lcloud.core.stream"
+local crypto = require("lcloud.core.crypto")
+local stream = require("lcloud.core.stream")
 
 local function readAll(src, n)
    local out = {}

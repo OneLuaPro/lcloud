@@ -1,4 +1,4 @@
-local xml = require "lcloud.core.xml"
+local xml = require("lcloud.core.xml")
 
 describe("core.xml", function()
    it("parses an S3 listing", function()

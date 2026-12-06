@@ -2,7 +2,8 @@
 --
 -- Signs every request with AWS Signature Version 4 and talks to the
 -- service only through `lcloud.core.http`. It follows the backend
--- interface of `doc/design.md`; the API in `lcloud` is its only user.
+-- interface of `doc/ldoc/manual/07-design.md`; the API in `lcloud` is
+-- its only user.
 --
 -- Besides AWS, any service with the S3 API works through `endpoint`,
 -- `region` and `urlStyle`, e.g. MinIO or moto. A service that answers
@@ -17,11 +18,11 @@
 -- Internal module.
 -- @module lcloud.backend.s3
 
-local crypto = require "lcloud.core.crypto"
-local errors = require "lcloud.core.errors"
-local http = require "lcloud.core.http"
-local util = require "lcloud.core.util"
-local xml = require "lcloud.core.xml"
+local crypto = require("lcloud.core.crypto")
+local errors = require("lcloud.core.errors")
+local http = require("lcloud.core.http")
+local util = require("lcloud.core.util")
+local xml = require("lcloud.core.xml")
 
 local M = {}
 
@@ -490,10 +491,10 @@ end
 
 --- The backend object, made by `new`.
 --
--- It has the methods of the backend interface in `doc/design.md` and
--- the table `limits`. Each method returns its result, or
--- `nil, errmsg, info` on a failure of the service; wrong arguments
--- raise an error.
+-- It has the methods of the backend interface
+-- (`doc/ldoc/manual/07-design.md`) and the table `limits`. Each
+-- method returns its result, or `nil, errmsg, info` on a failure of
+-- the service; wrong arguments raise an error.
 -- @type Backend
 
 --- Attributes of an object.

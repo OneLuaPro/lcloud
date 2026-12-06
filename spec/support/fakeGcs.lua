@@ -32,10 +32,10 @@
 -- Owned by test-gcs.
 -- @module spec.support.fakeGcs
 
-local fakeS3 = require "spec.support.fakeS3"
-local crypto = require "lcloud.core.crypto"
-local util = require "lcloud.core.util"
-local xml = require "lcloud.core.xml"
+local fakeS3 = require("spec.support.fakeS3")
+local crypto = require("lcloud.core.crypto")
+local util = require("lcloud.core.util")
+local xml = require("lcloud.core.xml")
 
 local M = {}
 

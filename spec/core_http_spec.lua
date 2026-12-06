@@ -1,8 +1,8 @@
 -- core.http against the local test server in spec/support/server.lua,
 -- which needs luv.
 
-local http = require "lcloud.core.http"
-local stream = require "lcloud.core.stream"
+local http = require("lcloud.core.http")
+local stream = require("lcloud.core.stream")
 
 local okLuv, luv = pcall(require, "luv")
 

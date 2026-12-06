@@ -1,4 +1,4 @@
-local errors = require "lcloud.core.errors"
+local errors = require("lcloud.core.errors")
 
 describe("core.errors", function()
    it("makes info tables with the default for retryable", function()
