@@ -468,7 +468,7 @@ scenario("api", function()
 
    local p = fs:path(uri("api")) / "sub" / "up.txt"
    check("CloudPath: name and parent", p:name() == "up.txt"
-            and p:parent():uri() == uri("api/sub"))
+            and p:parent():uri() == uri("api/sub/"))
    check("CloudPath: exists and read", p:exists() == true
             and p:read() == "uploaded from a file\n")
 

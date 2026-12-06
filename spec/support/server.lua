@@ -5,6 +5,7 @@
 -- Routes:
 --   /echo            200; body: method, request head, blank line, body
 --   /bytes/N         200 with N bytes
+--   /chunked/N       200 with N bytes in chunks, without Content-Length
 --   /status/CODE     CODE with an XML error document
 --   /flaky/ID/N      503 with Retry-After: 0 for the first N requests
 --                    of ID, then 200 with the request body
@@ -39,6 +40,17 @@ local function handle(client, head, body)
       n = tonumber(target:match("%d+"))
       respond(client, 200, string.rep("0123456789", n // 10 + 1):sub(1, n),
               nil, isHead)
+   elseif target:match("^/chunked/%d+$") then
+      -- the size is unknown until the end, as with some servers
+      n = tonumber(target:match("%d+"))
+      local data = string.rep("0123456789", n // 10 + 1):sub(1, n)
+      local out = { "HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n" }
+      for i = 1, n, 65536 do
+         local part = data:sub(i, i + 65535)
+         out[#out + 1] = string.format("%x\r\n%s\r\n", #part, part)
+      end
+      out[#out + 1] = "0\r\n\r\n"
+      client:write(isHead and out[1] or table.concat(out))
    elseif target:match("^/status/%d+$") then
       n = tonumber(target:match("%d+"))
       respond(client, n, "<Error><Code>Status" .. n .. "</Code>"

@@ -40,6 +40,16 @@ describe("core.xml", function()
       assert.is_nil(xml.errorOf(nil))
    end)
 
+   it("decodes references and keeps broken ones as text", function()
+      local doc = assert(xml.parse("<a>&lt;&#65;&#x42;&#xe4;&amp;lt;</a>"))
+      assert.are.equal("<AB\u{e4}&lt;", doc.kids[1].text)
+      for _, ref in ipairs({ "&#zz;", "&x41;", "&#x;", "&#99999999;",
+                             "&nope;", "&#-1;" }) do
+         local d = assert(xml.parse("<a>" .. ref .. "</a>"))
+         assert.are.equal(ref, d.kids[1].text)
+      end
+   end)
+
    it("rejects broken documents", function()
       assert.is_nil(xml.parse("<a><b></a>"))
       assert.is_nil(xml.parse("<a>"))

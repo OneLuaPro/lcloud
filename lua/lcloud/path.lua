@@ -11,9 +11,15 @@
 --     print(file:name(), file:stem(), file:suffix())
 --     file:uploadFrom("archive.zip")
 --
--- The names follow Penlight's `pl.path` and Python's cloudpathlib. A
--- trailing slash is dropped: `s3://b/dir/` and `s3://b/dir` are the
--- same path. Pure path operations send no request.
+-- The names follow Penlight's `pl.path` and Python's cloudpathlib.
+-- Pure path operations send no request.
+--
+-- A path keeps a trailing slash: `s3://b/dir/` names a "directory" and
+-- is not the same path as `s3://b/dir`. So `uploadFrom` and `copyTo`
+-- to a directory path append the file name, as `fs:upload` and
+-- `fs:copy` do, and `read` or `rm` without `recursive` on one raise an
+-- error. Empty segments (`//`) are dropped, and a bucket has one form:
+-- `s3://b/` is `s3://b`.
 -- @module lcloud.path
 
 local M = {}
@@ -46,13 +52,16 @@ end
 local CloudPath = {}
 CloudPath.__index = CloudPath
 
--- normalized form: no trailing slash, no empty segments
+-- normalized form: no empty segments, a trailing slash kept except
+-- for the bucket itself
 local function normalize(uri)
    local scheme, bucket, key = M.parse(uri)
    local parts = {}
    for seg in key:gmatch("[^/]+") do parts[#parts + 1] = seg end
+   local dir = #parts > 0 and key:sub(-1) == "/"
    key = table.concat(parts, "/")
    return scheme .. "://" .. bucket .. (key ~= "" and ("/" .. key) or "")
+      .. (dir and "/" or "")
 end
 
 --- Make a path.
@@ -97,18 +106,20 @@ function CloudPath:bucket()
 end
 
 --- The key, without a leading slash; `""` for the bucket itself.
+-- The key of a directory path ends in `/`.
 -- @treturn string
 function CloudPath:key()
    local _, _, key = M.parse(self._uri)
    return key
 end
 
---- The last component; the bucket for the bucket itself.
+--- The last component, without a trailing slash; the bucket for the
+-- bucket itself.
 -- @treturn string
 function CloudPath:name()
    local key = self:key()
    if key == "" then return self:bucket() end
-   return key:match("([^/]+)$")
+   return key:match("([^/]+)/?$")
 end
 
 --- The name without its last suffix: `"a.tar"` for `"a.tar.gz"`.
@@ -126,15 +137,18 @@ function CloudPath:suffix()
    return name:match("^.+(%.[^.]*)$") or ""
 end
 
---- The parent; the bucket's parent is the bucket.
+--- The parent, a directory path with a trailing slash; the bucket's
+-- parent is the bucket.
 -- @treturn CloudPath
 function CloudPath:parent()
    local scheme, bucket, key = M.parse(self._uri)
-   local parent = key:match("^(.*)/[^/]*$") or ""
+   local parent = key:match("^(.*/)[^/]+/?$") or ""
    return M.new(self.fs, scheme .. "://" .. bucket .. "/" .. parent)
 end
 
 --- Join components to this path.
+-- It makes no difference whether this path ends in `/`; a last
+-- component that ends in `/` makes a directory path.
 -- @string ... components; each may contain slashes
 -- @treturn CloudPath
 function CloudPath:join(...)
@@ -180,7 +194,9 @@ function CloudPath:ls(opts) return fsOf(self):ls(self._uri, opts) end
 -- @string pattern relative to this path, e.g. `"**/*.csv"`
 -- @return as `fs:glob`
 function CloudPath:glob(pattern)
-   return fsOf(self):glob(self._uri .. "/" .. pattern)
+   local base = self._uri
+   if base:sub(-1) ~= "/" then base = base .. "/" end
+   return fsOf(self):glob(base .. pattern)
 end
 
 --- `fs:read` on this path.
@@ -197,6 +213,7 @@ function CloudPath:write(data, opts)
 end
 
 --- `fs:upload` to this path.
+-- A directory path gets the file name appended.
 -- @string localPath
 -- @tab[opt] opts as for `fs:upload`
 -- @return as `fs:upload`
@@ -213,7 +230,8 @@ function CloudPath:downloadTo(localPath, opts)
 end
 
 --- `fs:copy` from this path.
--- @param other a `CloudPath` or a URI
+-- @param other a `CloudPath` or a URI; a directory gets the name of
+-- this path appended
 -- @tab[opt] opts as for `fs:copy`
 -- @return as `fs:copy`
 function CloudPath:copyTo(other, opts)

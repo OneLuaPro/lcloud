@@ -69,11 +69,17 @@ print(st.size, os.date("!%c", st.modification), st.etag)
 ```
 
 Each entry of `fs:ls` has `uri`, `key`, `name`, `size`, `modification`,
-`etag` and `mode`; `recursive = true` lists all objects below instead
-of one level. In a glob pattern, `*` and `?` match within one level,
-`**` across levels, `[abc]` and `[a-z]` match one character and `[!a]`
-negates. The listing starts at the part before the first wildcard, so
-a wildcard early in the pattern lists much.
+`etag` and `mode`; the `uri` and `key` of a directory end in `/`.
+`recursive = true` lists all objects below instead of one level. In a
+glob pattern, `*` and `?` match within one level, `**` across levels,
+`[abc]` and `[a-z]` match one character and `[!a]` negates. The
+listing starts at the part before the first wildcard, so a wildcard
+early in the pattern lists much.
+
+`fs:ls` on a URI that names an object, or on a prefix with nothing
+below it, returns an empty list, not a failure: an object store has
+no directories that could be missing. Use `fs:exists` or `fs:stat` to
+tell an object, a directory and nothing apart.
 
 `modification` is a number as from `os.time()`, in UTC, and the field
 names match `lfs.attributes`.
@@ -106,8 +112,8 @@ assert(fs:rm("s3://bucket/backup/", { recursive = true }))
 Within one cloud service, `fs:copy` copies on the server: no data
 passes through the script, and S3 and Cloud Storage copy up to 5 GiB
 that way. Between two cloud services, the data goes through a
-temporary local file (in `TEMP`, `TMP` or `TMPDIR`). The example
-`cross_cloud.lua` shows it.
+temporary local file (in `TEMP`, `TMP` or `TMPDIR`). Content type and
+metadata go along either way. The example `cross_cloud.lua` shows it.
 
 ## Progress and abort
 
@@ -115,7 +121,9 @@ An upload larger than `chunkSize` (8 MiB by default, at least the
 smallest part of the cloud service) goes up in parts. When a part fails
 after its retries, or the transfer is aborted, lcloud removes the
 unfinished upload from the cloud service, so no parts are left to be
-billed.
+billed. This needs the script to keep running: a script that is
+killed in the middle of an upload leaves its parts behind, see
+@{05-cloud-services.md|Cloud services} for how to clean them up.
 
 `fs:upload`, `fs:download`, `fs:copy`, `fs:read` and `fs:write` take a
 function `progress(done, total)` in their options. `done` is the number
@@ -123,6 +131,11 @@ of bytes moved so far and `total` the size of the whole transfer, over
 all parts. lcloud calls it at most every 100 ms, plus once for the last
 byte. When it returns `false`, the transfer stops and the call returns
 `nil, "aborted", info` with `info.kind == "Aborted"`.
+
+In `fs:read` and `fs:download`, the call for the last byte comes when
+all data has arrived, so `false` there aborts nothing. When a cloud
+service sends a download without its size, they call `progress` only
+that once, at the end, and the download cannot be aborted through it.
 
 ```lua
 -- a bar of 40 characters: [##########..............................]
@@ -169,7 +182,7 @@ file paths and has the operations of `fs` for its URI:
 local dir = fs:path("s3://bucket/export/")
 local file = dir / "2026" / "data.csv"    -- s3://bucket/export/2026/data.csv
 print(file:name(), file:stem(), file:suffix())   -- data.csv  data  .csv
-print(file:parent():uri())                -- s3://bucket/export/2026
+print(file:parent():uri())                -- s3://bucket/export/2026/
 assert(file:uploadFrom("data.csv"))
 print(assert(file:stat()).size)
 assert(file:rm())
@@ -180,3 +193,10 @@ The methods `exists`, `stat`, `ls`, `glob`, `read`, `write`,
 method of `fs` with the same name (`uploadFrom` is `fs:upload`,
 `downloadTo` is `fs:download`, `copyTo` is `fs:copy`) and return what
 it returns.
+
+A path keeps a trailing slash, so `dir` above is a directory and not
+the same path as `fs:path("s3://bucket/export")`: `dir:uploadFrom(f)`
+appends the file name, as `fs:upload` does, and `dir:read()` raises an
+error. `name()` drops the slash, `parent()` returns a directory, and
+`/` and `join` work with and without it. Empty segments (`//`) are
+dropped; `s3://bucket/` and `s3://bucket` are the same path.

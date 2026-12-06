@@ -5,8 +5,10 @@ S3-compatible services), Azure Blob Storage and Google Cloud Storage:
 a script lists, reads, writes, uploads, downloads, copies and removes
 objects the same way at every provider, and makes presigned URLs.
 
-lcloud is pure Lua for Lua 5.5 on Lua-cURLv3 and lua-openssl, with luv
-for the clock. It is developed at
+lcloud is pure Lua for Lua 5.5 on Lua-cURLv3 and lua-openssl.
+Optional are luv or LuaSocket, for a finer clock and short sleeps
+between retries, and lua-cjson, for the token response of an Azure
+service principal; OneLuaPro brings all of them. It is developed at
 [github.com/OneLuaPro/lcloud](https://github.com/OneLuaPro/lcloud) and
 released under the MIT license.
 
@@ -90,8 +92,8 @@ the API raises an error. See @{04-error-handling.md|Error handling}.
 Many functions take an optional last argument `opts`. It is always a
 table with named fields; each field has a default, so a field, or the
 whole table, can be left out. A value that is not a table raises an
-error; fields a function does not know are ignored, so check the
-spelling.
+error, and so does a field the function does not know, so a typo
+shows up at once.
 
 ```lua
 -- defaults: no table at all

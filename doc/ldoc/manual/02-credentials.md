@@ -47,6 +47,9 @@ machine, not a bug in the script.
 <code>"path"</code> (default with <code>endpoint</code>)</td></tr>
 </table>
 
+No other field is allowed in `cfg`: a typo such as `regoin` raises an
+error instead of falling back to `us-east-1` without a word.
+
 ## Azure Blob Storage
 
 Azure accepts three kinds of credentials. From the environment,

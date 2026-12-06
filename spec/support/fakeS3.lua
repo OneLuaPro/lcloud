@@ -137,6 +137,11 @@ function M.new(cfg)
       defaults = { timeout = 60, retries = 3 },
       new = function(opts)
          local c = { opts = opts or {}, fake = f }
+         -- what a backend may use of a real client to repeat an
+         -- answer on its own, without waiting
+         c.retries = c.opts.retries or f.http.defaults.retries
+         c.sleep = function() end
+         function c.delay() return 0 end
          f.clients[#f.clients + 1] = c
          function c.request(self, req) return f:handle(req, self.opts) end
          function c.close() end

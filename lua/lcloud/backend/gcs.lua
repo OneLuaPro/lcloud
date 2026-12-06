@@ -111,11 +111,21 @@ function M.new(cfg, opts)
    if cfg.keyId == nil or cfg.secret == nil then
       error("gcs: cfg.keyId and cfg.secret are required", 2)
    end
-   local b = s3.new({ keyId = cfg.keyId, secret = cfg.secret,
-                      region = M.region,
-                      endpoint = cfg.endpoint or M.endpoint,
-                      urlStyle = cfg.urlStyle or "path" },
-                    opts, M.flavor)
+   -- s3.new raises a misuse for its caller; through pcall such an
+   -- error carries no position, so it is raised again for ours; any
+   -- other error stays as it is
+   local s3cfg = { keyId = cfg.keyId, secret = cfg.secret,
+                   region = M.region,
+                   endpoint = cfg.endpoint or M.endpoint,
+                   urlStyle = cfg.urlStyle or "path" }
+   local ok, b, msg, info = pcall(s3.new, s3cfg, opts, M.flavor)
+   if not ok then
+      if type(b) == "string" and not b:find("^.-:%d+: ") then
+         error(b, 2)
+      end
+      error(b, 0)
+   end
+   if not b then return nil, msg, info end
    b.limits = util.copy(M.limits)
    return b
 end

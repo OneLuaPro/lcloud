@@ -6,7 +6,7 @@ has to provide. Scripts need only the public API in the modules
 
 ## Layers
 
-lcloud is pure Lua on Lua-cURLv3, lua-openssl and luv. It has three
+lcloud is pure Lua on Lua-cURLv3 and lua-openssl. It has three
 layers:
 
 - **API** (`lcloud`, `lcloud.path`): what scripts see. It picks the
@@ -19,9 +19,11 @@ layers:
   formats of one provider. A backend talks to the network only through
   the core, never to curl or OpenSSL directly.
 
-luv gives the clock and sleeps below a second; without it, lcloud
-falls back to LuaSocket or to whole seconds. C code is added only
-where a measurement shows a bottleneck.
+Optional modules: luv gives a monotonic clock and sleeps below a
+second; without it, lcloud falls back to LuaSocket, and without both
+to whole seconds and a busy wait. lua-cjson reads the token response
+of an Azure service principal; without it, a small pattern reader
+does. C code is added only where a measurement shows a bottleneck.
 
 ## Source layout
 
@@ -117,7 +119,12 @@ and raises an error for wrong arguments. In addition:
   without quotes, `metadata` has lower-case names without the
   provider's prefix.
 - Every request goes through `core.http`, with `idempotent` set for
-  `GET`, `HEAD`, `DELETE` and a `PUT` from a source that can rewind.
+  `GET`, `HEAD` and `DELETE`, for a `PUT` with a string body or a
+  source that can rewind (also a part or a block), for a copy on the
+  server and for finishing a multipart upload (S3
+  `CompleteMultipartUpload`, Azure `Put Block List`). Starting an S3
+  multipart upload (`POST ?uploads`) is not idempotent: a repeat
+  would leave a second upload open.
 - The backend maps the provider's code and status to a `kind`;
   something the provider cannot do fails with kind `NotSupported`.
 - Keys, tokens and secrets go into an `errors.newMasker()`, which

@@ -223,6 +223,12 @@ local function fromEnvironment()
    }
 end
 
+-- the fields of cfg; any other field is a programming error
+local knownFields = {
+   keyId = true, secret = true, sessionToken = true, region = true,
+   endpoint = true, urlStyle = true,
+}
+
 local function checkField(who, cfg, name, required)
    local v = cfg[name]
    if v == nil and not required then return end
@@ -263,6 +269,8 @@ Backend.__index = Backend
 -- Fields of `cfg`: `keyId`, `secret` (required), `sessionToken`,
 -- `region` (default `"us-east-1"`), `endpoint` (default AWS, e.g.
 -- `"http://127.0.0.1:5000"`), `urlStyle` (`"vhost"` or `"path"`).
+-- Any other field raises an error, so a typo such as `regoin` cannot
+-- fall back to `us-east-1` unnoticed.
 --
 -- Without `cfg` the backend reads `AWS_ACCESS_KEY_ID`,
 -- `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` (or
@@ -300,6 +308,11 @@ function M.new(cfg, opts, flavor)
                                .. "AWS_SECRET_ACCESS_KEY are not set",
                             { provider = "s3", kind = "Auth",
                               code = "NoCredentials" })
+      end
+   end
+   for k in pairs(cfg) do
+      if not knownFields[k] then
+         error(who .. ": unknown field cfg." .. tostring(k), 2)
       end
    end
    checkField(who, cfg, "keyId", true)
@@ -438,14 +451,29 @@ function Backend:call(r)
 end
 
 -- a call that expects an XML document in the response
+--
+-- S3 may answer 200 with an error document, e.g. InternalError for
+-- CompleteMultipartUpload and CopyObject. Such an answer of an
+-- idempotent request is repeated like a failed status: up to
+-- `retries` times, when its kind is retryable, with the wait of the
+-- client.
 function Backend:callXml(r, top)
-   local status, h, body = self:call(r)
-   if not status then return nil, h, body end
-   local doc = xml.parse(body or "")
-   if doc and xml.find(doc, "Error") then
-      -- S3 may answer 200 with an error document
-      return self:failure(status, h, body,
-                          r.bucket .. "/" .. (r.key or ""))
+   local status, h, body, doc
+   local attempt = 0
+   while true do
+      attempt = attempt + 1
+      status, h, body = self:call(r)
+      if not status then return nil, h, body end
+      doc = xml.parse(body or "")
+      if not (doc and xml.find(doc, "Error")) then break end
+      local _, fmsg, finfo = self:failure(status, h, body,
+                                          r.bucket .. "/"
+                                             .. (r.key or ""))
+      if not (r.idempotent and finfo.retryable
+              and attempt <= self.http.retries) then
+         return nil, fmsg, finfo
+      end
+      self.http.sleep(self.http:delay(attempt, h))
    end
    local node = doc and xml.find(doc, top)
    if not node then
@@ -660,6 +688,8 @@ function Backend:list(bucket, prefix, o)
 end
 
 --- Copy an object on the server, within S3 (up to 5 GiB).
+--
+-- A 200 with an error document that may pass is repeated.
 -- @string sb source bucket
 -- @string sk source key
 -- @string db target bucket
@@ -733,11 +763,23 @@ function Backend:mpPart(h, n, src, progress)
    if type(src) == "string" then r.body = src else r.source = src end
    local status, hdr, info = self:call(r)
    if not status then return nil, hdr, info end
-   h.etags[n] = hdr["etag"]
+   -- without the ETag the part would silently drop out of the list
+   -- of mpComplete
+   local etag = hdr["etag"]
+   if not etag or etag == "" then
+      return self:fail(self.provider .. ": no ETag for part " .. n,
+                       { kind = "Server", code = "BadResponse",
+                         status = status,
+                         requestId = self:requestIdOf(hdr) })
+   end
+   h.etags[n] = etag
    return true
 end
 
 --- Finish a multipart upload.
+--
+-- The request is idempotent: a failure that may pass, also a 200 with
+-- an error document, is repeated, as AWS recommends.
 -- @tab h the handle from `mpCreate`
 -- @treturn ?tab `{etag}`
 -- @treturn ?string message
@@ -754,7 +796,7 @@ function Backend:mpComplete(h)
    end
    local res, msg, info = self:callXml({
          method = "POST", bucket = h.bucket, key = h.key,
-         query = { uploadId = h.id },
+         query = { uploadId = h.id }, idempotent = true,
          headers = { ["Content-Type"] = "application/xml" },
          body = xml.write(xml.node("CompleteMultipartUpload", parts)) },
       "CompleteMultipartUploadResult")

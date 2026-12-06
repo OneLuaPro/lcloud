@@ -125,6 +125,30 @@ describe("core.stream", function()
          assert.are.same({ 5, 20 }, seen)
       end)
 
+      it("waits until the total is known", function()
+         local calls = {}
+         local t = stream.progress(function(done, total)
+               calls[#calls + 1] = { done, total }
+         end, nil, 0)
+         local p = t:part(0)
+         assert.is_true(p(0, 0))        -- curl before the headers
+         assert.are.same({}, calls)
+         assert.is_true(p(10, 30))
+         assert.is_true(p(30, 30))
+         assert.is_true(t:at(30))       -- the last byte only once
+         assert.are.same({ { 10, 30 }, { 30, 30 } }, calls)
+      end)
+
+      it("reports an empty transfer at the end", function()
+         local calls = {}
+         local t = stream.progress(function(done, total)
+               calls[#calls + 1] = { done, total }
+         end, nil, 0)
+         assert.is_true(t:part(0)(0, 0))
+         assert.is_true(t:at(0))
+         assert.are.same({ { 0, 0 } }, calls)
+      end)
+
       it("works without a function", function()
          local t = stream.progress(nil, 10)
          assert.is_true(t:part(0)(5, 10))

@@ -75,6 +75,15 @@ objects at the end:
 lua doc/ldoc/examples/basics.lua az://mycontainer/lcloud_example/
 ```
 
+Unlike the specs and `tests/live`, the examples load lcloud from the
+Lua path, that is the installed one. To run them against the sources
+in `lua/`, put that directory in front (cmd):
+
+```
+lua -e "package.path='lua/?.lua;lua/?/init.lua;'..package.path" ^
+   doc/ldoc/examples/basics.lua az://mycontainer/lcloud_example/
+```
+
 ## Documentation
 
 CMake builds this documentation with LDoc when it configures the
@@ -82,8 +91,11 @@ project with `LCLOUD_BUILD_DOC` on (the default) and finds `ldoc`, and
 installs it to `share/doc/lcloud`. To build it by hand:
 
 ```
-ldoc -c doc/ldoc/config.ld -d build/doc .
+ldoc --fatalwarnings -c doc/ldoc/config.ld -d ../../build/doc .
 ```
+
+LDoc works in `doc/ldoc`, the directory of `config.ld`, so `-d` is
+relative to it; the result lands in `build/doc`.
 
 LDoc must run without warnings. A pull request builds the
 documentation on GitHub as well; a push to `master` publishes it on

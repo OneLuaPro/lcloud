@@ -461,28 +461,85 @@ describe("s3 specifics", function()
          failure("NotFound", b:put("no-bucket", "k", "x", {}))
       end)
 
-      it("fails a completion that answers 200 with an error", function()
+      -- an error document with status 200, as S3 sends it for
+      -- CompleteMultipartUpload and CopyObject
+      local function errorIn200(code)
+         return function()
+            return 200, { ["x-amz-request-id"] = "R2" },
+            '<?xml version="1.0" encoding="UTF-8"?>\n\n<Error><Code>'
+               .. code .. "</Code><Message>message of " .. code
+               .. "</Message></Error>"
+         end
+      end
+
+      it("marks a completion idempotent", function()
          local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
          assert(b:mpPart(h, 1, stream.stringSource("tiny")))
-         fake:inject(function()
-               return 200, { ["x-amz-request-id"] = "R2" },
-               '<?xml version="1.0" encoding="UTF-8"?>\n\n<Error><Code>'
-                  .. "InternalError</Code><Message>We encountered an"
-                  .. " internal error.</Message></Error>"
-         end)
-         local info = failure("Server", b:mpComplete(h))
-         assert.are.equal("InternalError", info.code)
-         assert.is_true(b:mpAbort(h))
+         assert(b:mpComplete(h))
+         assert.is_true(fake:last("POST").idempotent)
       end)
 
-      it("fails a copy that answers 200 with an error", function()
+      it("repeats a completion that answers 200 with an error",
+         function()
+            local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
+            assert(b:mpPart(h, 1, stream.stringSource("tiny")))
+            local before = #fake.requests
+            fake:inject(errorIn200("InternalError"))
+            local r = assert(b:mpComplete(h))
+            assert.is_string(r.etag)
+            assert.are.equal(before + 2, #fake.requests)
+            assert.are.equal("tiny", b:get(BUCKET, "mp.bin"))
+      end)
+
+      it("fails a completion that answers 200 with an error each time",
+         function()
+            local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
+            assert(b:mpPart(h, 1, stream.stringSource("tiny")))
+            local before = #fake.requests
+            for _ = 1, 4 do fake:inject(errorIn200("InternalError")) end
+            local info = failure("Server", b:mpComplete(h))
+            assert.are.equal("InternalError", info.code)
+            assert.are.equal("R2", info.requestId)
+            -- the first attempt and three repeats
+            assert.are.equal(before + 4, #fake.requests)
+            assert.is_true(b:mpAbort(h))
+      end)
+
+      it("does not repeat an error in a 200 that cannot pass",
+         function()
+            local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
+            assert(b:mpPart(h, 1, stream.stringSource("tiny")))
+            local before = #fake.requests
+            fake:inject(errorIn200("InvalidPart"))
+            failure("Invalid", b:mpComplete(h))
+            assert.are.equal(before + 1, #fake.requests)
+            assert.is_true(b:mpAbort(h))
+      end)
+
+      it("repeats a copy that answers 200 with an error", function()
          assert(b:put(BUCKET, "c.txt", "c", {}))
-         fake:inject(function()
-               return 200, {},
-               "<Error><Code>SlowDown</Code><Message>slow</Message>"
-                  .. "</Error>"
-         end)
-         failure("Throttled", b:copy(BUCKET, "c.txt", BUCKET, "c2.txt"))
+         local before = #fake.requests
+         fake:inject(errorIn200("SlowDown"))
+         assert.is_true(b:copy(BUCKET, "c.txt", BUCKET, "c2.txt"))
+         assert.are.equal(before + 2, #fake.requests)
+         assert.are.equal("c", b:get(BUCKET, "c2.txt"))
+      end)
+
+      it("fails a copy that answers 200 with an error each time",
+         function()
+            assert(b:put(BUCKET, "c.txt", "c", {}))
+            for _ = 1, 4 do fake:inject(errorIn200("SlowDown")) end
+            failure("Throttled",
+                    b:copy(BUCKET, "c.txt", BUCKET, "c2.txt"))
+      end)
+
+      it("fails a part whose answer has no ETag", function()
+         local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))
+         fake:inject(function() return 200, {}, "" end)
+         local info = failure("Server", b:mpPart(h, 1, "data"))
+         assert.are.equal("BadResponse", info.code)
+         assert.is_nil(next(h.etags))
+         assert.is_true(b:mpAbort(h))
       end)
 
       it("passes failures of the transport on, masked", function()
@@ -551,6 +608,17 @@ describe("s3 specifics", function()
          assert.has_error(function() b:head(BUCKET, nil) end)
          assert.has_error(function() b:put(BUCKET, "k", 42, {}) end)
          assert.has_error(function() b:get(BUCKET, {}, {}) end)
+      end)
+
+      it("refuses an unknown field of cfg", function()
+         local ok, err = pcall(load, fake.http,
+                               awsCfg({ regoin = "eu-west-1" }))
+         assert.is_false(ok)
+         assert.is_truthy(tostring(err):find("cfg.regoin", 1, true), err)
+         -- the fields of the environment stay valid
+         assert.is_table(load(fake.http, awsCfg({
+                                 sessionToken = TOKEN, urlStyle = "path",
+                                 endpoint = "http://127.0.0.1:9" })))
       end)
    end)
 end)

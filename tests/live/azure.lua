@@ -427,14 +427,8 @@ function scenarios.sas()
    roundTrip(b, "sas")
    local url, msg, inf = b:presign(CONTAINER, k("sas/a.txt"),
                                    { expires = 300, method = "GET" })
-   if url then
-      local status, _, body = http.request({ url = url })
-      check("sas: a URL with the token reads",
-            status == 200 and body == "hello azure", tostring(status))
-   else
-      check("sas: presign says NotSupported", inf and inf.kind
-               == "NotSupported", why(msg, inf))
-   end
+   check("sas: presign says NotSupported",
+         not url and inf and inf.kind == "NotSupported", why(msg, inf))
    local readOnly = azure.new({ accountName = ACCOUNT, endpoint = endpoint,
                                 sasToken = containerSas("rl", 900) }, {})
    checkKind("sas: a read-only token cannot write",

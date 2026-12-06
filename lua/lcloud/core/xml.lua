@@ -15,14 +15,21 @@ local entities = {
    amp = "&", lt = "<", gt = ">", quot = "\"", apos = "'",
 }
 
+-- the character of a numeric reference, or nil when it is not one
+local function charRef(digits, base)
+   local n = tonumber(digits, base)
+   if n and n <= 0x10FFFF then return utf8.char(n) end
+end
+
+-- replace entity and character references; anything else that looks
+-- like one (a broken response) stays as it is
 local function decode(s)
-   return (s:gsub("&(#?x?)(%w+);", function(kind, name)
-                     if kind == "#" then
-                        return utf8.char(tonumber(name))
-                     elseif kind == "#x" then
-                        return utf8.char(tonumber(name, 16))
-                     end
-                     return entities[name] or ("&" .. name .. ";")
+   return (s:gsub("&([#%w]+);", function(ref)
+                     local dec = ref:match("^#(%d+)$")
+                     if dec then return charRef(dec, 10) end
+                     local hex = ref:match("^#x(%x+)$")
+                     if hex then return charRef(hex, 16) end
+                     return entities[ref]
    end))
 end
 

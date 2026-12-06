@@ -30,15 +30,30 @@ parts than allowed.
   in Lua would slow them down, and TLS protects the data anyway.
 - `fs:presign` signs with the key; `expires` may be at most 7 days,
   more raises an error.
+- Without the right `s3:ListBucket` on the bucket, S3 answers a
+  request for a missing object with status 403, so it fails with kind
+  `AccessDenied` instead of `NotFound`. A script that tests for
+  `NotFound` needs that right.
+- S3 keeps the parts of an unfinished multipart upload and bills them
+  until the upload is aborted. lcloud aborts a failed upload, but a
+  script killed in the middle of one leaves the parts behind. A
+  lifecycle rule with the action `AbortIncompleteMultipartUpload`
+  (e.g. after one day) on the bucket removes them.
 
 ## Azure Blob Storage
 
 - `fs:presign` makes a service SAS with an account key (permission
-  `r` for `GET`, `cw` for `PUT`). With a SAS token, it returns the URL
-  with that token as it is, which ignores `expires` and `method`. With
-  a service principal it fails with kind `NotSupported`. A `PUT` to a
+  `r` for `GET`, `cw` for `PUT`); Azure sets no maximum for
+  `expires`. With a SAS token or a service principal it fails with
+  kind `NotSupported`: the URL would have to carry the SAS token
+  itself, with all its rights and its whole lifetime. A `PUT` to a
   presigned Azure URL must send the header
   `x-ms-blob-type: BlockBlob`.
+- Names of metadata may hold only letters, digits and `_`, and must
+  not start with a digit (they are C# identifiers). Other names, such
+  as `my-key`, fail with kind `Invalid`; this also happens when
+  `fs:copy` takes the metadata of an S3 or Cloud Storage object over
+  to Azure.
 - Azure cannot delete single uncommitted blocks. When a multipart
   upload fails and no blob exists under the key, lcloud removes the
   blocks by committing an empty block list and deleting the blob; an
@@ -73,4 +88,6 @@ signed with an HMAC key. What differs from S3:
   single uploads.
 - Cloud Storage keeps the parts of an unfinished multipart upload
   without a time limit and bills them. lcloud aborts a failed upload;
-  a script killed in the middle of one leaves the parts behind.
+  a script killed in the middle of one leaves the parts behind. A
+  lifecycle rule of the bucket can abort such uploads after a set
+  age.

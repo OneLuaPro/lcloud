@@ -4,9 +4,10 @@
 --
 -- Makes a presigned PUT URL, uploads through it with Lua-cURLv3 alone,
 -- then reads the object back through a presigned GET URL. The directory
--- URI may name any cloud service, as in basics.lua. With an Azure
--- service principal, presigning is not supported and the example says
--- so. Everything below the directory is removed at the end.
+-- URI may name any cloud service, as in basics.lua. Azure presigns
+-- only with an account key; with a SAS token or a service principal,
+-- presigning is not supported and the example says so. Everything
+-- below the directory is removed at the end.
 
 local lcloud = require("lcloud")
 

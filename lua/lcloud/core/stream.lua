@@ -203,7 +203,10 @@ end
 --- A progress tracker over a sequence of transfers.
 -- It adds up the bytes of all parts of an upload, calls the user's
 -- function at most every `interval` seconds (and always for the last
--- byte), and remembers when the user aborted.
+-- byte), and remembers when the user aborted. As long as neither the
+-- tracker nor the transfer knows the total (curl reports `(0, 0)`
+-- before the headers of a download), the function is not called; the
+-- caller then ends with `tracker:at(done)` once the size is known.
 --
 -- The tracker has two methods: `tracker:part(base)` returns a
 -- `function(done, total)` for one transfer that starts at `base`
@@ -221,14 +224,16 @@ function M.progress(fn, total, interval)
    interval = interval or 0.1
    local t = { total = total, base = 0, aborted = false }
    local last = -math.huge
-   local lastDone = -1
+   local lastDone, lastAll = -1, -1
 
    local function report(done, all, force)
       if not fn or t.aborted then return not t.aborted end
+      -- the last byte comes through once, not twice
+      if done == lastDone and all == lastAll then return true end
       local now = util.now()
       if force or now - last >= interval then
          if done ~= lastDone or force then
-            last, lastDone = now, done
+            last, lastDone, lastAll = now, done, all
             if fn(done, all) == false then
                t.aborted = true
                return false
@@ -242,6 +247,8 @@ function M.progress(fn, total, interval)
    function t.part(_, base)
       return function(done, ptotal)
          if t.aborted then return false end
+         -- nothing to report before the size is known
+         if t.total == nil and ptotal == 0 then return true end
          return report(base + done, t.total or (base + ptotal), false)
       end
    end

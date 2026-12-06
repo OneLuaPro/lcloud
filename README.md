@@ -3,8 +3,10 @@
 Cloud storage client for Lua: AWS S3, Azure Blob Storage and Google
 Cloud Storage behind one API.
 
-lcloud is pure Lua for Lua 5.5. It needs Lua-cURLv3 and lua-openssl;
-luv is optional and gives a finer clock for retries. It is released
+lcloud is pure Lua for Lua 5.5. It needs Lua-cURLv3 and lua-openssl.
+Optional are luv or LuaSocket, for a finer clock and short sleeps
+between retries, and lua-cjson, for the token response of an Azure
+service principal; OneLuaPro brings all of them. lcloud is released
 under the MIT license.
 
 ## Quick start
@@ -39,8 +41,11 @@ CMake builds it with LDoc and installs it to `share/doc/lcloud`
 root of the repository:
 
 ```
-ldoc -c doc/ldoc/config.ld -d build/doc .
+ldoc --fatalwarnings -c doc/ldoc/config.ld -d ../../build/doc .
 ```
+
+LDoc works in `doc/ldoc`, the directory of `config.ld`, so `-d` is
+relative to it; the result lands in `build/doc`.
 
 ## Tests
 

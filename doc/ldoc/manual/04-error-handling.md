@@ -20,6 +20,10 @@ if not data then
 end
 ```
 
+S3 answers a missing object with `AccessDenied` instead of `NotFound`
+when the credentials lack the right `s3:ListBucket` on the bucket
+(see @{05-cloud-services.md|Cloud services}).
+
 ## The info table
 
 <table>
@@ -90,8 +94,9 @@ Failures of local files have `provider = "local"` and the kind
 ## Retries
 
 lcloud repeats a failed request by itself when the request is
-idempotent (reading, listing, deleting, writing from a source that can
-start over), the failure is retryable and no bytes were handed on
+idempotent (reading, listing, deleting, writing a string or from a
+source that can start over, a copy on the server, finishing a
+multipart upload), the failure is retryable and no bytes were handed on
 yet. There are up to `retries` repeats (default 3). The wait doubles
 from 0.5 s with some randomness, up to 30 s; a `Retry-After` of the
 service wins, also capped at 30 s. A failure that reaches the script

@@ -167,8 +167,9 @@ end
 -- -------------------------------------------------------------------
 -- clock
 
---- Wall clock in seconds, with sub-second resolution when luv or
--- LuaSocket is there.
+--- A clock in seconds for measuring intervals: monotonic with luv
+-- (`hrtime`), else the time of day from LuaSocket or `os.time()`;
+-- sub-second resolution with luv or LuaSocket.
 -- @treturn number
 function M.now()
    if luv then return luv.hrtime() / 1e9 end

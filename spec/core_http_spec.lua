@@ -211,6 +211,15 @@ describe("core.http", function()
       assert.are.equal("ReadError", info.code)
    end)
 
+   it("sends dot segments of a path as they are", function()
+      -- curl would turn /x/../echo into /echo; the server knows no
+      -- route /x/../echo
+      local status = client:request({ url = base .. "/x/../echo" })
+      assert.are.equal(404, status)
+      status = client:request({ url = base .. "/./echo" })
+      assert.are.equal(404, status)
+   end)
+
    it("refuses malformed requests", function()
       assert.has_error(function() client:request("http://x") end)
       assert.has_error(function() client:request({}) end)

@@ -57,15 +57,21 @@ endif()
 
 # ------------------------------------------------------------------------------
 # Project definition
-project(lcloud C)
+project(lcloud LANGUAGES NONE)
 
 # ------------------------------------------------------------------------------
 # Other settings
 set(CMAKE_VERBOSE_MAKEFILE OFF)
-# lcloud has nothing to compile; the build only generates the documentation
+# lcloud has nothing to compile (LANGUAGES NONE, no compiler needed); the
+# build only generates the documentation
 
 # ------------------------------------------------------------------------------
 # Setup GNU-alike installation directories
+# without a language CMake knows no architecture, and GNUInstallDirs would
+# warn about the library directory; lcloud installs no libraries
+if(NOT DEFINED CMAKE_INSTALL_LIBDIR)
+  set(CMAKE_INSTALL_LIBDIR lib)
+endif()
 include(GNUInstallDirs)
 set(INSTALL_DOCDIR
   ${CMAKE_INSTALL_DOCDIR} CACHE PATH "Installation directory for documentation")
@@ -112,7 +118,7 @@ if(LCLOUD_BUILD_DOC)
     # the paths in it from there; the output directory is absolute
     add_custom_command(
       OUTPUT "${LCLOUD_DOC_DIR}/index.html"
-      COMMAND "${LDOC_EXECUTABLE}" -c doc/ldoc/config.ld
+      COMMAND "${LDOC_EXECUTABLE}" --fatalwarnings -c doc/ldoc/config.ld
       -d "${LCLOUD_DOC_DIR}" .
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
       DEPENDS ${LCLOUD_DOC_SOURCES}

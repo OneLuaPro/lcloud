@@ -4,9 +4,10 @@
 -- A client keeps one curl handle, so connections are reused.
 --
 -- The client suppresses the headers curl adds on its own
--- (`Content-Type`, `Expect`, `Accept`), which would break signatures;
--- it sets the CA bundle (`CURL_CA_INFO` or `CURL_CA_BUNDLE`), the proxy,
--- time limits and buffer sizes, and returns response headers with
+-- (`Content-Type`, `Expect`, `Accept`), which would break signatures,
+-- and sends the path as is, `.` and `..` segments included. It sets
+-- the CA bundle (`CURL_CA_INFO` or `CURL_CA_BUNDLE`), the proxy, time
+-- limits and buffer sizes, and returns response headers with
 -- lower-case names.
 --
 -- Internal module.
@@ -114,6 +115,8 @@ function Client:once(req)
    end
 
    e:setopt_url(req.url)
+   -- keys like "a/../b" are legal; curl must not squash dot segments
+   e:setopt_path_as_is(true)
    e:setopt_httpheader(hlist)
    e:setopt_followlocation(false)
    e:setopt_connecttimeout(self.timeout)

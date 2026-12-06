@@ -859,6 +859,23 @@ describe("azure backend, offline", function()
          assert.are.equal("abc+def=", q.sig)
       end)
 
+      it("cannot presign, the token would leak", function()
+         for _, cfg in ipairs({
+               { accountName = ACCOUNT, sasToken = SAS },
+               { connectionString = "BlobEndpoint=https://acc.blob."
+                    .. "core.windows.net/;SharedAccessSignature=" .. SAS },
+         }) do
+            fake.requests = {}
+            local b = new(cfg)
+            for _, method in ipairs({ "GET", "PUT" }) do
+               assertFailure("NotSupported",
+                             b:presign("cont", "a.txt",
+                                       { expires = 60, method = method }))
+            end
+            assert.are.equal(0, #fake.requests)
+         end
+      end)
+
       it("authorizes the source of a copy", function()
          local b = new({ accountName = ACCOUNT, sasToken = SAS })
          fake.route = function()
@@ -1031,6 +1048,45 @@ describe("azure backend, offline", function()
          b = new({ connectionString = CS })
       end)
 
+      it("refuses unknown cfg fields", function()
+         assert.has_error(function()
+               new({ accountName = ACCOUNT, accountKey = KEY,
+                     endpiont = "https://example.invalid" })
+         end, "azure: unknown field cfg.endpiont")
+      end)
+
+      it("refuses a bad maxKeys", function()
+         for _, n in ipairs({ 0, -1, 1.5, "10" }) do
+            assert.has_error(function()
+                  b:list("cont", "", { maxKeys = n })
+            end)
+         end
+         assert.are.equal(0, #fake.requests)
+      end)
+
+      it("has its own copy of limits", function()
+         local mod = load()
+         local b2 = mod.new({ connectionString = CS }, {})
+         assert.are_not.equal(mod.limits, b2.limits)
+         assert.are.same(mod.limits, b2.limits)
+      end)
+
+      it("names a failed or aborted copy CopyFailed or CopyAborted",
+         function()
+            for state, code in pairs({ failed = "CopyFailed",
+                                       aborted = "CopyAborted" }) do
+               fake.route = function()
+                  return 202, { ["x-ms-copy-status"] = state,
+                                ["x-ms-copy-status-description"] = "boom" }
+               end
+               local r, _, info = b:copy("cont", "a", "cont", "b")
+               assert.is_nil(r)
+               assert.are.equal("Server", info.kind)
+               assert.are.equal(code, info.code)
+               assert.is_false(info.retryable)
+            end
+         end)
+
       local cases = {
          { 404, "BlobNotFound", "NotFound" },
          { 404, "ContainerNotFound", "NotFound" },
@@ -1184,6 +1240,10 @@ end
 describe("azure backend against Azurite", function()
    if not available then
       pending(MODULE .. " is not there yet")
+      return
+   end
+   if AZURITE == "0" then
+      pending("Azurite skipped (LCLOUD_TEST_AZURITE=0)")
       return
    end
    if not azuriteUp then

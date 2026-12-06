@@ -61,6 +61,78 @@ describe("lcloud", function()
          assert.has_error(function() lcloud.new("fast") end)
          assert.has_error(function() fs:ls("mem://b/", "deep") end)
       end)
+
+      it("refuses unknown fields in opts", function()
+         local tmp = tmpFile()
+         assert(fs:write("mem://b/o.txt", "x"))
+         local calls = {
+            function() lcloud.new({ timout = 5 }) end,
+            function() fs:write("mem://b/o.txt", "x", { contentTyp = "t" })
+            end,
+            function() fs:read("mem://b/o.txt", { lenght = 1 }) end,
+            function() fs:ls("mem://b/", { recursiv = true }) end,
+            function() fs:download("mem://b/o.txt", tmp, { progres = 1 })
+            end,
+            function() fs:upload(tmp, "mem://b/u.txt", { chunksize = 5 })
+            end,
+            function() fs:copy("mem://b/o.txt", "mem://b/p", { x = 1 }) end,
+            function() fs:presign("mem://b/o.txt", { expire = 60 }) end,
+            function() fs:rm("mem://b/o.txt", { recursiv = true }) end,
+            function() fs:path("mem://b/o.txt"):read({ lenght = 1 }) end,
+         }
+         for i, fn in ipairs(calls) do
+            local ok, err = pcall(fn)
+            assert.is_false(ok, "call " .. i)
+            assert.truthy(tostring(err):find("unknown option", 1, true),
+                          err)
+            -- the error points at this file, not into lcloud
+            assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+         end
+         os.remove(tmp)
+      end)
+
+      it("checks the options of lcloud.new", function()
+         assert.are.equal(60, lcloud.defaults.timeout)
+         assert.are.equal(3, lcloud.defaults.retries)
+         local fresh = lcloud.new()
+         assert.are.equal(60, fresh.opts.timeout)
+         assert.are.equal(3, fresh.opts.retries)
+         fresh = lcloud.new({ timeout = 5, retries = 0, chunkSize = 8e6 })
+         assert.are.equal(5, fresh.opts.timeout)
+         assert.are.equal(0, fresh.opts.retries)
+         assert.are.equal(8000000, fresh.chunkSize)
+         for _, o in ipairs({
+               { chunkSize = "8M" }, { chunkSize = 0 }, { timeout = "60" },
+               { timeout = 0 }, { timeout = 0.5 }, { retries = -1 },
+               { retries = 1.5 }, { maxReadBytes = {} }, { proxy = 1 } }) do
+            assert.has_error(function() lcloud.new(o) end)
+         end
+      end)
+
+      it("reports misuse found by a backend at the caller", function()
+         local err = select(2, pcall(function()
+               fs:auth("s3", { keyId = "AKID", secret = "x", region = 5 })
+         end))
+         assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+         assert.truthy(tostring(err):find("region", 1, true), err)
+         -- GCS hands its cfg on to the S3 backend
+         for _, cfg in ipairs({
+               { keyId = 5, secret = "x" },
+               { keyId = "GOOG1", secret = "x", endpoint = "nope" },
+               { keyId = "GOOG1", secret = "x", urlStyle = "dns" } }) do
+            err = select(2, pcall(function() fs:auth("gcs", cfg) end))
+            assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+            assert.truthy(tostring(err):find("gcs: ", 1, true), err)
+         end
+         -- an internal error of a backend keeps its position
+         package.loaded["spec.support.buggy"] = {
+            new = function() error("internal bug") end }
+         lcloud.backends.buggy = "spec.support.buggy"
+         err = select(2, pcall(function() fs:auth("buggy") end))
+         lcloud.backends.buggy = nil
+         assert.truthy(tostring(err):find("lcloud_spec.lua:%d+: internal"),
+                       err)
+      end)
    end)
 
    describe("write, read and stat", function()
@@ -97,6 +169,27 @@ describe("lcloud", function()
          assert.are.equal(0, memory.openUploads(b))
       end)
 
+      it("checks offset and length itself", function()
+         assert(fs:auth("s3", { keyId = "AKID", secret = "x" }))
+         for _, o in ipairs({ { offset = -1 }, { length = -1 },
+                              { offset = 1.5 }, { length = "2" },
+                              { maxBytes = -1 } }) do
+            local ok, err = pcall(function() fs:read("s3://b/k", o) end)
+            assert.is_false(ok)
+            assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+         end
+      end)
+
+      it("reads zero bytes with a HEAD", function()
+         assert(fs:write("mem://b/z.txt", "data"))
+         b.calls = {}
+         assert.are.equal("", fs:read("mem://b/z.txt", { length = 0 }))
+         assert.are.same({ "head" }, b.calls)
+         local data, _, info = fs:read("mem://b/missing", { length = 0 })
+         assert.is_nil(data)
+         assert.are.equal("NotFound", info.kind)
+      end)
+
       it("reports missing objects", function()
          local r, msg, info = fs:read("mem://b/none")
          assert.is_nil(r)
@@ -128,6 +221,10 @@ describe("lcloud", function()
          assert.is_false(fs:exists("mem://b/nope"))
          assert.is_true(fs:exists("mem://b"))
          assert.is_false(fs:exists("mem://nobucket"))
+         local other = lcloud.new()
+         assert(other:auth("memory", { buckets = { "empty" } }))
+         assert.is_true(other:exists("mem://empty"))
+         assert.is_true(other:exists("mem://empty/"))
          assert.are.equal("directory", fs:stat("mem://b/d").mode)
          assert.are.equal("directory", fs:stat("mem://b").mode)
       end)
@@ -142,6 +239,10 @@ describe("lcloud", function()
                          names)
          assert.are.equal("mem://b/d/a.csv", list[1].uri)
          assert.are.equal(7, list[1].size)
+         -- a directory keeps its trailing slash
+         assert.are.equal("mem://b/d/sub/", list[3].uri)
+         assert.are.equal("d/sub/", list[3].key)
+         assert.are.equal("sub", list[3].name)
       end)
 
       it("lists recursively", function()
@@ -168,6 +269,22 @@ describe("lcloud", function()
             found[#found + 1] = uri
          end
          assert.are.same({ "mem://b/d/b.csv" }, found)
+      end)
+
+      it("skips placeholder objects in recursive ls and glob", function()
+         assert(b:put("b", "d/sub/", "", {}))
+         local list = assert(fs:ls("mem://b/d/", { recursive = true }))
+         assert.are.equal(4, #list)
+         for _, e in ipairs(list) do
+            assert.are_not.equal("/", e.key:sub(-1))
+         end
+         for uri in assert(fs:glob("mem://b/d/**")) do
+            assert.are_not.equal("/", uri:sub(-1))
+            assert.are_not.equal("mem://b/d/sub", uri)
+         end
+         -- rm still removes them
+         assert(fs:rm("mem://b/d/", { recursive = true }))
+         assert.is_nil(b.store.buckets.b["d/sub/"])
       end)
 
       it("removes recursively, and only when asked", function()
@@ -208,6 +325,18 @@ describe("lcloud", function()
             assert.is_true(hfs:exists("mem://h/empty"))
             assert.is_true(hfs:exists("mem://h/a/"))
          end)
+
+      it("finds an empty folder also with a trailing slash", function()
+         setupFs(true)
+         assert.is_true(hfs:exists("mem://h/empty/"))
+         local st = assert(hfs:stat("mem://h/empty/"))
+         assert.are.equal("directory", st.mode)
+         assert.is_false(hfs:exists("mem://h/none/"))
+         assert.is_false(hfs:exists("mem://h/a/f.txt/"))
+         local r, _, info = hfs:stat("mem://h/none/")
+         assert.is_nil(r)
+         assert.are.equal("NotFound", info.kind)
+      end)
 
       it("removes a tree with deleteTree, folders included", function()
          setupFs(true)
@@ -312,6 +441,53 @@ describe("lcloud", function()
          os.remove(dst)
       end)
 
+      it("leaves an existing directory alone", function()
+         local okLuv, luv = pcall(require, "luv")
+         if not okLuv then return end      -- needs luv for mkdir
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dir = tmpFile()
+         assert(luv.fs_mkdir(dir, tonumber("755", 8)))
+         local r, _, info = fs:download("mem://b/r.txt", dir)
+         local isDir = luv.fs_stat(dir)
+         local old = luv.fs_stat(dir .. ".lcloud-old")
+         luv.fs_rmdir(dir)
+         if old then luv.fs_rmdir(dir .. ".lcloud-old") end
+         assert.is_nil(r)
+         assert.are.equal("local", info.provider)
+         assert.are.equal("directory", isDir and isDir.type)
+         assert.is_nil(old)
+         assert.is_nil(readFile(dir .. ".lcloud-part"))
+      end)
+
+      it("keeps the old file when the rename fails", function()
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile("old")
+         -- luacheck: push ignore 122
+         local rename = os.rename
+         local renames = 0
+         os.rename = function(a, c)
+            renames = renames + 1
+            if renames == 2 then return nil, "rename denied" end
+            return rename(a, c)
+         end
+         local ok, r, msg, info = pcall(fs.download, fs, "mem://b/r.txt",
+                                        dst)
+         os.rename = rename
+         -- luacheck: pop
+         assert.is_true(ok, r)
+         assert.is_nil(r)
+         assert.are.equal("rename denied", msg)
+         assert.are.equal("local", info.provider)
+         assert.are.equal("old", readFile(dst))
+         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         -- without a failure, the new file replaces the old one
+         assert.is_true(fs:download("mem://b/r.txt", dst))
+         assert.are.equal("new", readFile(dst))
+         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         os.remove(dst)
+      end)
+
       it("reports a missing local file", function()
          local r, _, info = fs:upload("/no/such/file", "mem://b/x")
          assert.is_nil(r)
@@ -339,6 +515,26 @@ describe("lcloud", function()
          assert.is_true(fs:copy("mem://b/c1", "mem2://o/c2"))
          assert.are.equal("across", fs:read("mem2://o/c2"))
       end)
+
+      it("keeps content type and metadata across providers", function()
+         assert.is_true(fs:auth("memory2", { provider = "memory2",
+                                             buckets = { "o" } }))
+         assert(fs:write("mem://b/a.dat", "data", {
+                           contentType = "text/x-test",
+                           metadata = { origin = "spec" } }))
+         local seen = {}
+         assert.is_true(fs:copy("mem://b/a.dat", "mem2://o/", {
+                                   progress = function(done, total)
+                                      seen[#seen + 1] = done .. "/" .. total
+                                   end }))
+         local st = assert(fs:stat("mem2://o/a.dat"))
+         assert.are.equal("text/x-test", st.contentType)
+         assert.are.equal("spec", st.metadata.origin)
+         assert.are.equal("4/4", seen[#seen])
+         local r, _, info = fs:copy("mem://b/none", "mem2://o/")
+         assert.is_nil(r)
+         assert.are.equal("NotFound", info.kind)
+      end)
    end)
 
    describe("presign", function()
@@ -352,6 +548,11 @@ describe("lcloud", function()
          assert.has_error(function()
                fs:presign("mem://b/x", { expires = -1 })
          end)
+         assert.has_error(function()
+               fs:presign("mem://b/x", { expires = 0.5 })
+         end)
+         assert.are.equal("memory://b/x?method=GET&expires=1",
+                          fs:presign("mem://b/x", { expires = 1.9 }))
       end)
    end)
 
@@ -375,6 +576,28 @@ describe("lcloud", function()
          assert.is_true(file:rm())
          assert.is_false(file:exists())
          os.remove(dst)
+      end)
+
+      it("treats a path with a trailing slash as a directory", function()
+         local src = tmpFile("a,b\n")
+         local name = src:match("([^/\\]+)$")
+         local dir = fs:path("mem://b/dir/")
+         assert.is_true(dir:uploadFrom(src))
+         assert.is_true(fs:exists("mem://b/dir/" .. name))
+         assert.is_false(fs:exists("mem://b/dir/dir"))
+         assert.are.equal("directory", fs:stat("mem://b/dir").mode)
+         assert(fs:write("mem://b/src.txt", "x"))
+         assert.is_true(fs:path("mem://b/src.txt"):copyTo(
+                           fs:path("mem://b/target/")))
+         assert.is_true(fs:exists("mem://b/target/src.txt"))
+         assert.has_error(function() dir:rm() end)
+         assert.has_error(function() dir:read() end)
+         local n = 0
+         for _ in dir:glob("*") do n = n + 1 end
+         assert.are.equal(1, n)
+         assert.is_true(dir:rm({ recursive = true }))
+         assert.is_false(fs:exists("mem://b/dir/" .. name))
+         os.remove(src)
       end)
    end)
 end)

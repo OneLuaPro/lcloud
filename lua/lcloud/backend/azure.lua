@@ -18,7 +18,11 @@
 -- Optional: `endpoint`, the blob endpoint URL (default
 -- `https://<accountName>.blob.core.windows.net`; a path after the host,
 -- as with Azurite, is kept), and `authority`, the Azure AD host (default
--- `https://login.microsoftonline.com`).
+-- `https://login.microsoftonline.com`). Any other field raises an
+-- error.
+--
+-- `presign` works only with an account key; with a SAS token or a
+-- service principal it returns `NotSupported`.
 --
 -- Without `cfg`, the backend reads `AZURE_STORAGE_CONNECTION_STRING`,
 -- or else `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
@@ -220,6 +224,13 @@ local function fromEnvironment()
                         code = "NoCredentials" })
 end
 
+-- the fields of cfg
+local knownFields = {
+   connectionString = true, accountName = true, accountKey = true,
+   sasToken = true, tenantId = true, clientId = true,
+   clientSecret = true, endpoint = true, authority = true,
+}
+
 local function checkString(cfg, name)
    local v = cfg[name]
    if v ~= nil and (type(v) ~= "string" or v == "") then
@@ -251,15 +262,16 @@ function M.new(cfg, opts)
       if not cfg then return nil, msg, info end
    end
    opts = opts or {}
-   for _, f in ipairs({ "connectionString", "accountName", "accountKey",
-                        "sasToken", "tenantId", "clientId",
-                        "clientSecret", "endpoint", "authority" }) do
-      checkString(cfg, f)
+   for k in pairs(cfg) do
+      if not knownFields[k] then
+         error("azure: unknown field cfg." .. tostring(k), 2)
+      end
    end
+   for f in pairs(knownFields) do checkString(cfg, f) end
 
    local b = setmetatable({}, Backend)
    b.provider = "azure"
-   b.limits = M.limits
+   b.limits = util.copy(M.limits)
    b.masker = errors.newMasker()
    b.http = http.new({ provider = "azure", proxy = opts.proxy,
                        timeout = opts.timeout, retries = opts.retries })
@@ -641,7 +653,12 @@ end
 -- @treturn ?tab info
 function Backend:list(container, prefix, o)
    checkName(container)
-   local page, msg, info = self:listPage(container, prefix, o or {})
+   o = o or {}
+   if o.maxKeys ~= nil and (math.type(o.maxKeys) ~= "integer"
+                            or o.maxKeys < 1) then
+      error("azure: maxKeys must be a positive integer", 2)
+   end
+   local page, msg, info = self:listPage(container, prefix, o)
    if not page then return nil, msg, info end
    local items = {}
    for _, item in ipairs(page.items) do
@@ -739,9 +756,11 @@ function Backend:copy(sb, sk, db, dk)
       state = h["x-ms-copy-status"]
    end
    if state and state ~= "success" then
+      -- CopyFailed or CopyAborted
+      local code = "Copy" .. state:sub(1, 1):upper() .. state:sub(2)
       return self:fail("copy " .. state .. ": "
                           .. tostring(h["x-ms-copy-status-description"]),
-                       { kind = "Server", code = "Copy" .. state,
+                       { kind = "Server", code = code,
                          requestId = h["x-ms-request-id"],
                          retryable = false })
    end
@@ -864,9 +883,10 @@ function Backend:mpAbort(h)
 end
 
 --- A URL that allows one method on a blob without credentials.
--- With an account key, a service SAS; with a SAS token, the URL with
--- that token as it is, which ignores `expires` and `method`; with an
--- Azure AD token, `NotSupported`.
+-- Only with an account key: a service SAS for this blob and method.
+-- With a SAS token or an Azure AD token, `NotSupported`; handing out
+-- the SAS token itself would grant all its rights for its whole
+-- lifetime. Azure sets no maximum for `expires`.
 -- For `PUT`, the client must send `x-ms-blob-type: BlockBlob`.
 -- @string container
 -- @string key the blob name
@@ -886,9 +906,8 @@ function Backend:presign(container, key, o)
    if type(expires) ~= "number" or expires <= 0 then
       error("azure: presign expires must be a positive number", 2)
    end
-   if self.sas then return (self:url(container, key)) end
    if not self.key then
-      return self:fail("presign needs an account key or a SAS token", {
+      return self:fail("presign needs an account key", {
                           kind = "NotSupported" })
    end
    local sas = M.blobSas(self.account, self.key, container, key,
