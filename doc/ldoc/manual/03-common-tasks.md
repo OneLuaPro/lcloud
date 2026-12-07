@@ -112,8 +112,13 @@ assert(fs:rm("s3://bucket/backup/", { recursive = true }))
 Within one cloud service, `fs:copy` copies on the server: no data
 passes through the script, and S3 and Cloud Storage copy up to 5 GiB
 that way. Between two cloud services, the data goes through a
-temporary local file (in `TEMP`, `TMP` or `TMPDIR`). Content type and
-metadata go along either way. The example `cross_cloud.lua` shows it.
+temporary local file, which lcloud removes afterwards, also after a
+failure or an abort. Outside Windows, the file is made readable only
+by its owner, under a name nobody can take first, in `TMPDIR`, `TEMP`
+or `TMP` (the first that is set, else `/tmp`); without luv, or with a
+luv that lacks `fs_mkstemp`, it goes to `/tmp`. On Windows it goes to
+`TEMP`, `TMP` or `TMPDIR`. Content type and metadata go along either
+way. The example `cross_cloud.lua` shows it.
 
 ## Progress and abort
 

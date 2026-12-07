@@ -56,4 +56,141 @@ describe("core.util", function()
    it("reads the environment", function()
       assert.is_nil(util.var("LCLOUD_SURELY_UNSET_VARIABLE"))
    end)
+
+   describe("temporary files", function()
+      -- Windows only names the file in TEMP; elsewhere the file is made
+      -- in TMPDIR with mode 0600
+      local windows = package.config:sub(1, 1) == "\\"
+      local okLuv, luv = pcall(require, "luv")
+      local realVar, env, dir
+
+      before_each(function()
+         env = {}
+         realVar = util.var
+         util.var = function(name) return env[name] end
+         if okLuv then
+            dir = assert(luv.fs_mkdtemp(
+                            (realVar("TEMP") or realVar("TMPDIR")
+                                or "/tmp") .. "/lcloud-spec-XXXXXX"))
+         end
+      end)
+
+      after_each(function()
+         util.var = realVar
+         if dir then
+            for name in luv.fs_scandir_next, luv.fs_scandir(dir) do
+               os.remove(dir .. "/" .. name)
+            end
+            luv.fs_rmdir(dir)
+            dir = nil
+         end
+      end)
+
+      if not okLuv then
+         pending("needs luv")
+         return
+      end
+
+      local function isIn(d, name)
+         return name:sub(1, #d + #"/lcloud-") == d .. "/lcloud-"
+      end
+
+      it("picks the directory by the rules of the system", function()
+         local first, second = "TEMP", "TMP"
+         if not windows then first, second = "TMPDIR", "TEMP" end
+         env.TMPDIR, env.TEMP, env.TMP = "/no/such/a", "/no/such/b",
+            "/no/such/c"
+         env[first] = dir
+         local a = assert(util.tmpFile())
+         local b = assert(util.tmpFile())
+         assert.are_not.equal(a, b)
+         assert.is_true(isIn(dir, a), a)
+         -- the next variable counts when the first is unset
+         env[first] = nil
+         env[second] = dir
+         assert.is_true(isIn(dir, assert(util.tmpFile())))
+         -- Windows does not make the file, the others do
+         assert.are.equal(not windows, luv.fs_stat(a) ~= nil)
+      end)
+
+      it("makes a private file outside Windows", function()
+         if windows then
+            pending("Linux only")
+            return
+         end
+         env.TMPDIR = dir
+         local a = assert(util.tmpFile())
+         local st = assert(luv.fs_stat(a))
+         assert.are.equal("file", st.type)
+         assert.are.equal(0, st.size)
+         assert.are.equal(tonumber("600", 8), st.mode & tonumber("777", 8))
+      end)
+
+      it("fails in a directory that does not exist", function()
+         local missing = dir .. "/no/such/dir"
+         env.TMPDIR, env.TEMP, env.TMP = missing, missing, missing
+         local name, msg = util.tmpFile()
+         if windows then
+            -- the name comes back; opening it fails
+            assert.is_true(isIn(missing, name))
+            assert.is_nil(io.open(name, "wb"))
+         else
+            assert.is_nil(name)
+            assert.is_string(msg)
+         end
+      end)
+
+      it("works with a luv that has no fs_mkstemp", function()
+         -- luv before libuv 1.34; the rest of luv stays usable
+         local old = {}
+         for k, v in pairs(luv) do old[k] = v end
+         old.fs_mkstemp = nil
+         local realUtil = package.loaded["lcloud.core.util"]
+         package.loaded["lcloud.core.util"] = nil
+         package.loaded.luv = old
+         local ok, plain = pcall(require, "lcloud.core.util")
+         package.loaded.luv = luv
+         package.loaded["lcloud.core.util"] = realUtil
+         assert(ok, plain)
+         plain.var = function(name) return env[name] end
+         env.TMPDIR, env.TEMP = dir, dir
+         local name = assert(plain.tmpFile())
+         if windows then
+            -- Windows never used fs_mkstemp: a name in TEMP
+            assert.is_true(isIn(dir, name))
+            return
+         end
+         -- os.tmpname makes the file in /tmp, not in TMPDIR
+         local st = luv.fs_stat(name)
+         os.remove(name)
+         assert.are.equal("/tmp/", name:sub(1, 5))
+         assert.are.equal("file", st and st.type)
+      end)
+
+      it("works without luv", function()
+         local realUtil = package.loaded["lcloud.core.util"]
+         package.loaded["lcloud.core.util"] = nil
+         package.loaded.luv = nil
+         package.preload.luv = function() error("no luv here") end
+         local ok, plain = pcall(require, "lcloud.core.util")
+         package.preload.luv = nil
+         package.loaded.luv = luv
+         package.loaded["lcloud.core.util"] = realUtil
+         assert(ok, plain)
+         if windows then
+            -- the same as with luv: a name in TEMP
+            plain.var = function(name) return env[name] end
+            env.TEMP = dir
+            assert.is_true(isIn(dir, assert(plain.tmpFile())))
+            return
+         end
+         -- os.tmpname makes the file in /tmp, with mode 0600
+         local name = assert(plain.tmpFile())
+         local st = luv.fs_stat(name)
+         os.remove(name)
+         assert.are.equal("/tmp/", name:sub(1, 5))
+         assert.are.equal("file", st and st.type)
+         assert.are.equal(tonumber("600", 8), st.mode & tonumber("777", 8))
+      end)
+   end)
 end)

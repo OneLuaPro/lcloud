@@ -193,6 +193,55 @@ function M.sleep(s)
 end
 
 -- -------------------------------------------------------------------
+-- temporary files
+
+local windows = package.config:sub(1, 1) == "\\"
+
+-- the directory for temporary files, without a trailing separator
+local function tmpDir()
+   local dir
+   if windows then
+      dir = M.var("TEMP") or M.var("TMP") or M.var("TMPDIR")
+   else
+      dir = M.var("TMPDIR") or M.var("TEMP") or M.var("TMP")
+   end
+   return ((dir or "/tmp"):gsub("[/\\]+$", ""))
+end
+
+--- Make a temporary file for data of the user.
+--
+-- Outside Windows, the file is created at once, empty, readable only
+-- by its owner, under a name nobody can guess or take first: in
+-- `TMPDIR`, `TEMP` or `TMP` (the first that is set, else `/tmp`) with
+-- `fs_mkstemp` of luv, or without it in `/tmp` with `os.tmpname`,
+-- which uses `mkstemp` there too. The caller may open the file again
+-- by its name, but must not delete and make it anew.
+--
+-- On Windows, where `TEMP` belongs to the user, the file is not
+-- created; its name is `lcloud-<time>-<random>.tmp` in `TEMP`, `TMP`
+-- or `TMPDIR`.
+-- @treturn ?string the file name
+-- @treturn ?string message, when no file could be made
+function M.tmpFile()
+   if windows then
+      return string.format("%s/lcloud-%d-%06d.tmp", tmpDir(), os.time(),
+                           math.random(0, 999999))
+   end
+   -- fs_mkstemp came with libuv 1.34; an older luv takes os.tmpname
+   if luv and luv.fs_mkstemp then
+      local fd, path = luv.fs_mkstemp(tmpDir() .. "/lcloud-XXXXXX")
+      if not fd then return nil, tostring(path) end
+      luv.fs_close(fd)
+      return path
+   end
+   -- a Lua built for POSIX (as for Linux and macOS) makes the file
+   -- with mkstemp in /tmp
+   local ok, path = pcall(os.tmpname)
+   if not ok then return nil, tostring(path) end
+   return path
+end
+
+-- -------------------------------------------------------------------
 -- tables
 
 --- Shallow copy of a table.

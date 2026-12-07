@@ -104,14 +104,6 @@ local function dirPrefix(key)
    return key .. "/"
 end
 
-local function tmpFile()
-   local dir = (util.var("TEMP") or util.var("TMP") or util.var("TMPDIR")
-                   or "/tmp"):gsub("[/\\]+$", "")
-   local name = string.format("lcloud-%d-%06d.tmp", os.time(),
-                              math.random(0, 999999))
-   return dir .. "/" .. name
-end
-
 -- the fields each function accepts in opts
 local optFields = {
    ["lcloud.new"] = { "proxy", "caInfo", "timeout", "retries",
@@ -714,7 +706,7 @@ function Fs:upload(localPath, uri, opts)
    local b, bucket, key, provider = self:resolve(uri)
    if isDirKey(key) then key = key .. basename(localPath) end
    local size, err = stream.fileSize(localPath)
-   if not size then return stream.localFailure(err) end
+   if not size then return stream.localFailure(err, "ReadError") end
    return self:putFrom(b, bucket, key, size, function(offset, len)
                           return stream.fileSource(localPath, offset, len)
                        end, opts, provider)
@@ -733,24 +725,45 @@ local function replaceFile(part, target)
       f:close()
       if rerr then
          os.remove(part)
-         return stream.localFailure(target .. ": " .. tostring(rerr))
+         return stream.localFailure(target .. ": " .. tostring(rerr),
+                                    "WriteError")
       end
       old = target .. ".lcloud-old"
       os.remove(old)
       local ok, err = os.rename(target, old)
       if not ok then
          os.remove(part)
-         return stream.localFailure(err)
+         return stream.localFailure(err, "WriteError")
       end
    end
    local ok, err = os.rename(part, target)
    if not ok then
       os.remove(part)
       if old then os.rename(old, target) end
-      return stream.localFailure(err)
+      return stream.localFailure(err, "WriteError")
    end
    if old then os.remove(old) end
    return true
+end
+
+-- GET an object into the file `path`, which is made or emptied; the
+-- number of bytes, or nil, msg, info
+local function getInto(b, bucket, key, path, progress)
+   local fileSink, close, sinfo = stream.fileSink(path)
+   if not fileSink then return nil, close, sinfo end
+   local received = 0
+   local function sink(chunk)
+      received = received + #chunk
+      return fileSink(chunk)
+   end
+   local ok, msg, info = b:get(bucket, key, { sink = sink,
+                                              progress = progress })
+   local cok, cerr = close()
+   if ok and not cok then
+      ok, msg, info = stream.localFailure(cerr, "WriteError")
+   end
+   if not ok then return nil, msg, info end
+   return received
 end
 
 --- Download an object into a local file.
@@ -778,24 +791,14 @@ function Fs:download(uri, localPath, opts)
       localPath = localPath .. basename(key)
    end
    local part = localPath .. ".lcloud-part"
-   local fileSink, close, sinfo = stream.fileSink(part)
-   if not fileSink then return nil, close, sinfo end
-   local received = 0
-   local function sink(chunk)
-      received = received + #chunk
-      return fileSink(chunk)
-   end
    local tracker = stream.progress(opts.progress)
-   local ok, msg, info = b:get(bucket, key, { sink = sink,
-                                              progress = tracker:part(0) })
-   local cok, cerr = close()
-   if ok and not cok then
-      ok, msg, info = stream.localFailure(cerr)
-   end
-   if not ok then
+   local received, msg, info = getInto(b, bucket, key, part,
+                                       tracker:part(0))
+   if not received then
       os.remove(part)
       return nil, msg, info
    end
+   local ok
    ok, msg, info = replaceFile(part, localPath)
    if not ok then return nil, msg, info end
    tracker:at(received)               -- the last byte, with its total
@@ -806,11 +809,13 @@ end
 -- Within one provider (one `fs:auth`), the copy happens on the server;
 -- S3 and Cloud Storage copy up to 5 GiB that way, and `progress` is not
 -- called. Across providers, the data goes through a temporary local
--- file (in `TEMP`, `TMP` or `TMPDIR`); the progress function then sees
--- the download and then the upload. The copy keeps content type and
--- metadata either way; Azure allows only letters, digits and `_` in
--- metadata names, so a copy to Azure with other names fails with kind
--- `Invalid`.
+-- file, which is removed in any case; outside Windows it is made
+-- readable only by its owner, in `TMPDIR`, `TEMP` or `TMP` (else in
+-- `/tmp`), on Windows it goes to `TEMP`, `TMP` or `TMPDIR`. The
+-- progress function sees the download and then the upload. The copy
+-- keeps content type and metadata either way; Azure allows only
+-- letters, digits and `_` in metadata names, so a copy to Azure with
+-- other names fails with kind `Invalid`.
 -- @string src source URI
 -- @string dst target URI; ending in `/`, the source name is appended
 -- @tab[opt] opts
@@ -831,17 +836,30 @@ function Fs:copy(src, dst, opts)
    -- content type and metadata go along, as with a copy on the server
    local st, msg, info = sb:head(sbucket, skey)
    if not st then return nil, msg, info end
-   local tmp = tmpFile()
-   local ok
-   ok, msg, info = self:download(src, tmp, { progress = opts.progress })
-   if ok then
+   -- the data goes straight into a file of our own (see util.tmpFile),
+   -- not through download, which would add files next to it
+   local tmp, terr = util.tmpFile()
+   if not tmp then
+      return stream.localFailure("temporary file: " .. tostring(terr),
+                                 "WriteError")
+   end
+   local function transfer()
+      local tracker = stream.progress(opts.progress)
+      local received, gmsg, ginfo = getInto(sb, sbucket, skey, tmp,
+                                            tracker:part(0))
+      if not received then return nil, gmsg, ginfo end
+      tracker:at(received)
       local scheme = pathmod.parse(dst)
-      ok, msg, info = self:upload(
+      return self:upload(
          tmp, scheme .. "://" .. dbucket .. "/" .. dkey,
          { progress = opts.progress, contentType = st.contentType,
            metadata = st.metadata })
    end
+   -- the file goes in every case, also when an error is raised
+   local cok, ok
+   cok, ok, msg, info = pcall(transfer)
    os.remove(tmp)
+   if not cok then error(ok, 0) end
    if not ok then return nil, msg, info end
    return true
 end

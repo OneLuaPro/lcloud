@@ -79,6 +79,40 @@ describe("core.stream", function()
       assert.is_string(msg)
       assert.are.equal("local", info.provider)
       assert.are.equal("NotFound", info.kind)
+      assert.are.equal("ReadError", info.code)
+   end)
+
+   it("reports a file sink that cannot be opened", function()
+      local sink, msg, info = stream.fileSink("/no/such/dir/file.bin")
+      assert.is_nil(sink)
+      assert.is_string(msg)
+      assert.are.equal("NotFound", info.kind)
+      assert.are.equal("WriteError", info.code)
+   end)
+
+   it("reports a write that fails by the cause", function()
+      -- a file whose writes are refused
+      local realOpen = io.open
+      local closed = false
+      -- luacheck: push ignore 122
+      io.open = function()
+         return {
+            write = function() return nil, "Permission denied" end,
+            close = function() closed = true; return true end,
+         }
+      end
+      local ok, sink, close = pcall(stream.fileSink, "any.bin")
+      io.open = realOpen
+      -- luacheck: pop
+      assert(ok, sink)
+      local r, msg, info = sink("data")
+      assert.is_true(close())
+      assert.is_true(closed)
+      assert.is_nil(r)
+      assert.are.equal("any.bin: Permission denied", msg)
+      assert.are.equal("local", info.provider)
+      assert.are.equal("AccessDenied", info.kind)
+      assert.are.equal("WriteError", info.code)
    end)
 
    it("collects with a limit", function()

@@ -19,22 +19,25 @@ local util = require("lcloud.core.util")
 local M = {}
 
 --- The failure of a local file operation.
--- `msg` is a message of `io.open` or the like; "No such file" gives
--- kind `NotFound`, "Permission denied" kind `AccessDenied`, the rest
--- kind `Invalid`.
+-- `msg` is a message of `io.open`, luv or the like; "no such file"
+-- gives kind `NotFound`, "permission denied" kind `AccessDenied`
+-- (either in any case), the rest kind `Invalid`.
 -- @function localFailure
 -- @string msg the message
+-- @string[opt] code for `info.code`, e.g. `"WriteError"`
 -- @return nil
 -- @treturn string `msg`
 -- @treturn tab info with provider `"local"`
-local function localFailure(msg)
+local function localFailure(msg, code)
    local kind = "Invalid"
-   if msg:find("No such file", 1, true) then
+   local lower = msg:lower()
+   if lower:find("no such file", 1, true) then
       kind = "NotFound"
-   elseif msg:find("ermission denied", 1, true) then
+   elseif lower:find("permission denied", 1, true) then
       kind = "AccessDenied"
    end
-   return errors.fail(msg, { provider = "local", kind = kind })
+   return errors.fail(msg, { provider = "local", kind = kind,
+                             code = code })
 end
 M.localFailure = localFailure
 
@@ -97,7 +100,7 @@ end
 function M.fileSource(path, offset, size, alg)
    offset = offset or 0
    local total, err = M.fileSize(path)
-   if not total then return localFailure(err) end
+   if not total then return localFailure(err, "ReadError") end
    if offset > total then
       error("offset beyond the end of " .. path, 2)
    end
@@ -180,13 +183,11 @@ end
 -- @treturn ?string message on failure
 function M.fileSink(path)
    local f, err = io.open(path, "wb")
-   if not f then return localFailure(err) end
+   if not f then return localFailure(err, "WriteError") end
    local function sink(chunk)
       local ok, werr = f:write(chunk)
       if not ok then
-         return errors.fail(path .. ": " .. tostring(werr),
-                            { provider = "local", kind = "Invalid",
-                              code = "WriteError" })
+         return localFailure(path .. ": " .. tostring(werr), "WriteError")
       end
    end
    local function close()

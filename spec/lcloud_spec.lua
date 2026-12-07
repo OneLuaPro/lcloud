@@ -467,6 +467,7 @@ describe("lcloud", function()
          if old then luv.fs_rmdir(dir .. ".lcloud-old") end
          assert.is_nil(r)
          assert.are.equal("local", info.provider)
+         assert.are.equal("WriteError", info.code)
          assert.are.equal("directory", isDir and isDir.type)
          assert.is_nil(old)
          assert.is_nil(readFile(dir .. ".lcloud-part"))
@@ -491,6 +492,7 @@ describe("lcloud", function()
          assert.is_nil(r)
          assert.are.equal("rename denied", msg)
          assert.are.equal("local", info.provider)
+         assert.are.equal("WriteError", info.code)
          assert.are.equal("old", readFile(dst))
          assert.is_nil(readFile(dst .. ".lcloud-part"))
          assert.is_nil(readFile(dst .. ".lcloud-old"))
@@ -501,11 +503,56 @@ describe("lcloud", function()
          os.remove(dst)
       end)
 
+      it("reports a target that cannot be moved aside", function()
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile("old")
+         -- luacheck: push ignore 122
+         local rename = os.rename
+         os.rename = function() return nil, "rename denied" end
+         local ok, r, msg, info = pcall(fs.download, fs, "mem://b/r.txt",
+                                        dst)
+         os.rename = rename
+         -- luacheck: pop
+         assert.is_true(ok, r)
+         assert.is_nil(r)
+         assert.are.equal("rename denied", msg)
+         assert.are.equal("local", info.provider)
+         assert.are.equal("WriteError", info.code)
+         assert.are.equal("old", readFile(dst))
+         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         os.remove(dst)
+      end)
+
+      it("reports a file that cannot be closed", function()
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile()
+         local stream = require("lcloud.core.stream")
+         local fileSink = stream.fileSink
+         stream.fileSink = function(path)
+            local sink, close = fileSink(path)
+            return sink, function()
+               close()
+               return nil, "disk full"
+            end
+         end
+         local ok, r, msg, info = pcall(fs.download, fs, "mem://b/r.txt",
+                                        dst)
+         stream.fileSink = fileSink
+         assert.is_true(ok, r)
+         assert.is_nil(r)
+         assert.are.equal("disk full", msg)
+         assert.are.equal("local", info.provider)
+         assert.are.equal("WriteError", info.code)
+         assert.is_nil(readFile(dst))
+         assert.is_nil(readFile(dst .. ".lcloud-part"))
+      end)
+
       it("reports a missing local file", function()
          local r, _, info = fs:upload("/no/such/file", "mem://b/x")
          assert.is_nil(r)
          assert.are.equal("local", info.provider)
          assert.are.equal("NotFound", info.kind)
+         assert.are.equal("ReadError", info.code)
       end)
    end)
 
@@ -547,6 +594,102 @@ describe("lcloud", function()
          local r, _, info = fs:copy("mem://b/none", "mem2://o/")
          assert.is_nil(r)
          assert.are.equal("NotFound", info.kind)
+      end)
+
+      describe("through a temporary file", function()
+         local util = require("lcloud.core.util")
+         local okLuv, luv = pcall(require, "luv")
+         local realVar, dir
+
+         -- the names in the temporary directory
+         local function left()
+            local names = {}
+            for name in luv.fs_scandir_next, luv.fs_scandir(dir) do
+               names[#names + 1] = name
+            end
+            return names
+         end
+
+         before_each(function()
+            if not okLuv then return end
+            dir = assert(luv.fs_mkdtemp(
+                            (util.var("TEMP") or util.var("TMPDIR")
+                                or "/tmp") .. "/lcloud-spec-XXXXXX"))
+            realVar = util.var
+            local env = { TMPDIR = dir, TEMP = dir, TMP = dir }
+            util.var = function(name) return env[name] end
+            assert.is_true(fs:auth("memory2", { provider = "memory2",
+                                                buckets = { "o" } }))
+            assert(fs:write("mem://b/t.txt", "data"))
+         end)
+
+         after_each(function()
+            if not okLuv then return end
+            util.var = realVar
+            for _, name in ipairs(left()) do os.remove(dir .. "/" .. name) end
+            luv.fs_rmdir(dir)
+         end)
+
+         if not okLuv then
+            pending("needs luv")
+            return
+         end
+
+         it("leaves nothing behind", function()
+            assert.is_true(fs:copy("mem://b/t.txt", "mem2://o/"))
+            assert.are.same({}, left())
+            -- a failure of the upload: the bucket is missing
+            local r, _, info = fs:copy("mem://b/t.txt", "mem2://none/")
+            assert.is_nil(r)
+            assert.are.equal("NotFound", info.kind)
+            assert.are.same({}, left())
+         end)
+
+         it("leaves nothing behind after an abort", function()
+            -- in the download
+            local r, _, info = fs:copy("mem://b/t.txt", "mem2://o/", {
+                                          progress = function()
+                                             return false
+                                          end })
+            assert.is_nil(r)
+            assert.are.equal("Aborted", info.kind)
+            assert.are.same({}, left())
+            -- in the upload, after the last byte of the download
+            local calls = 0
+            r, _, info = fs:copy("mem://b/t.txt", "mem2://o/", {
+                                    progress = function()
+                                       calls = calls + 1
+                                       return calls < 2
+                                    end })
+            assert.is_nil(r)
+            assert.are.equal("Aborted", info.kind)
+            assert.are.equal(2, calls)
+            assert.is_nil(fs:read("mem2://o/t.txt"))
+            assert.are.same({}, left())
+         end)
+
+         it("leaves nothing behind when an error is raised", function()
+            fs.backends.memory2.put = function() error("boom") end
+            assert.has_error(function()
+                  fs:copy("mem://b/t.txt", "mem2://o/")
+            end, "boom")
+            assert.are.same({}, left())
+         end)
+
+         it("reports a temporary file that cannot be made", function()
+            -- outside Windows making the file fails, on Windows opening
+            -- it; the failure is the same
+            local missing = dir .. "/no/such/dir"
+            local env = { TMPDIR = missing, TEMP = missing, TMP = missing }
+            util.var = function(name) return env[name] end
+            local r, _, info = fs:copy("mem://b/t.txt", "mem2://o/")
+            assert.is_nil(r)
+            assert.are.equal("local", info.provider)
+            assert.are.equal("NotFound", info.kind)
+            assert.are.equal("WriteError", info.code)
+            assert.is_nil(fs:read("mem2://o/t.txt"))
+            assert.are.same({}, left())
+         end)
       end)
    end)
 
