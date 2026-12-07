@@ -85,7 +85,7 @@ local fields = { keyId = true, secret = true, endpoint = true,
 -- `GCS_HMAC_ACCESS_ID` and `GCS_HMAC_SECRET`; when they are unset,
 -- `new` fails with kind `Auth` and code `NoCredentials`.
 -- @tab[opt] cfg credentials and settings
--- @tab[opt] opts `proxy`, `timeout` and `retries` for `http.new`
+-- @tab[opt] opts `proxy`, `caInfo`, `timeout` and `retries` for `http.new`
 -- @treturn ?tab the backend object
 -- @treturn ?string message, when the environment has no credentials
 -- @treturn ?tab info

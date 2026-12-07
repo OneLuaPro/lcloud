@@ -106,5 +106,41 @@ the `fs` object: `proxy` (a proxy URL; without it, curl reads
 `http_proxy`, `https_proxy` and `no_proxy`), `timeout` (seconds
 without progress, default 60), `retries` (repeats of a failed
 idempotent request, default 3), `chunkSize` and `maxReadBytes` (see
-@{03-common-tasks.md|Common tasks}). curl takes the CA bundle from
-the variable `CURL_CA_INFO` or `CURL_CA_BUNDLE`, where one is set.
+@{03-common-tasks.md|Common tasks}) and `caInfo` (the CA bundle,
+below).
+
+## CA bundle
+
+To check the certificate of a service, curl needs a bundle of trusted
+CA certificates. lcloud hands curl the first of these:
+
+1. the file in `caInfo` of `lcloud.new`;
+2. the file in the variable `CURL_CA_INFO`, then `CURL_CA_BUNDLE`;
+3. nothing, when curl was built with a bundle file or directory that
+   exists; curl then uses its own;
+4. outside Windows, the first file that exists of
+   `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu),
+   `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL),
+   `/etc/ssl/ca-bundle.pem` (openSUSE), `/etc/pki/tls/cacert.pem`,
+   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and
+   `/etc/ssl/cert.pem` (Alpine).
+
+On Windows, OneLuaPro sets `CURL_CA_INFO`, so nothing needs to be
+done. On Linux, the libcurl of the distribution knows the bundle of
+the system, and step 3 applies. Only a libcurl that was built without
+a bundle, or with one that is missing on this system, needs step 4,
+or a path of your own:
+
+```lua
+local fs = lcloud.new({ caInfo = "/etc/ssl/certs/ca-certificates.crt" })
+```
+
+or, in the shell, `export CURL_CA_INFO=/etc/ssl/certs/ca-certificates.crt`.
+
+When the bundle is missing, cannot be read or does not hold the CA of
+the service (for example behind a proxy that inspects TLS), a request
+fails with the kind `Certificate`; its message names the bundle in use
+(see @{04-error-handling.md|Error handling}). A host name that does
+not match the certificate, as with an `endpoint` given by its IP
+address, fails with the same kind; another bundle does not help
+there.

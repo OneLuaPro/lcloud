@@ -114,8 +114,8 @@ end
 
 -- the fields each function accepts in opts
 local optFields = {
-   ["lcloud.new"] = { "proxy", "timeout", "retries", "chunkSize",
-                      "maxReadBytes" },
+   ["lcloud.new"] = { "proxy", "caInfo", "timeout", "retries",
+                      "chunkSize", "maxReadBytes" },
    ls = { "recursive" },
    read = { "offset", "length", "maxBytes", "progress" },
    write = { "contentType", "metadata", "progress", "chunkSize" },
@@ -168,6 +168,9 @@ Fs.__index = Fs
 -- @tab[opt] opts
 -- @string[opt] opts.proxy proxy URL; without it, curl reads
 -- `http_proxy`, `https_proxy` and `no_proxy`
+-- @string[opt] opts.caInfo CA bundle file for TLS; without it,
+-- `CURL_CA_INFO` or `CURL_CA_BUNDLE`, else the bundle of curl or of
+-- the system (see @{02-credentials.md|Credentials})
 -- @int[opt] opts.timeout seconds without progress before a transfer
 -- fails, at least 1; see `defaults`
 -- @int[opt] opts.retries repeats of a failed idempotent request, at
@@ -183,10 +186,14 @@ function lcloud.new(opts)
    if opts.proxy ~= nil and type(opts.proxy) ~= "string" then
       error(who .. ": proxy must be a string", 2)
    end
+   if opts.caInfo ~= nil and type(opts.caInfo) ~= "string" then
+      error(who .. ": caInfo must be a string", 2)
+   end
    local d = lcloud.defaults
    local fs = setmetatable({}, Fs)
    fs.opts = {
       proxy = opts.proxy,
+      caInfo = opts.caInfo,
       timeout = checkCount(who, "timeout", opts.timeout or d.timeout, 1),
       retries = checkCount(who, "retries", opts.retries or d.retries, 0),
    }

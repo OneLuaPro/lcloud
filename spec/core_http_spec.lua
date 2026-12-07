@@ -6,6 +6,81 @@ local stream = require("lcloud.core.stream")
 
 local okLuv, luv = pcall(require, "luv")
 
+-- http.caBundle reads the environment through util.var; the tests
+-- replace that, since OneLuaPro sets CURL_CA_INFO
+describe("core.http CA bundle", function()
+   local util = require("lcloud.core.util")
+   local realVar, env
+
+   before_each(function()
+      env = {}
+      realVar = util.var
+      util.var = function(name) return env[name] end
+   end)
+
+   after_each(function() util.var = realVar end)
+
+   -- what curl and the system report: `files` exist, nothing else
+   local function probe(t)
+      local files = {}
+      for _, f in ipairs(t.files or {}) do files[f] = true end
+      return { windows = t.windows, cainfo = t.cainfo, capath = t.capath,
+               exists = function(p) return files[p] == true end }
+   end
+
+   local debian = "/etc/ssl/certs/ca-certificates.crt"
+   local fedora = "/etc/pki/tls/certs/ca-bundle.crt"
+
+   it("prefers caInfo, then CURL_CA_INFO, then CURL_CA_BUNDLE", function()
+      env.CURL_CA_INFO = "C:/OneLuaPro/ca.pem"
+      env.CURL_CA_BUNDLE = "/b.pem"
+      local p = probe({ files = { debian } })
+      assert.are.equal("/mine.pem", http.caBundle("/mine.pem", p))
+      assert.are.equal("C:/OneLuaPro/ca.pem", http.caBundle(nil, p))
+      env.CURL_CA_INFO = nil
+      assert.are.equal("/b.pem", http.caBundle(nil, p))
+   end)
+
+   it("leaves curl alone when its own bundle exists", function()
+      -- the second result names curl's bundle for messages
+      local ca, used = http.caBundle(nil, probe({
+         cainfo = debian, capath = "/etc/ssl/certs",
+         files = { debian, "/etc/ssl/certs", fedora } }))
+      assert.is_nil(ca)
+      assert.are.equal(debian, used)
+      ca, used = http.caBundle(nil, probe({
+         capath = "/etc/ssl/certs", files = { "/etc/ssl/certs", fedora } }))
+      assert.is_nil(ca)
+      assert.are.equal("/etc/ssl/certs", used)
+   end)
+
+   it("falls back to the bundle of the system", function()
+      -- curl knows no bundle
+      assert.are.equal(fedora, http.caBundle(nil, probe({
+         files = { fedora } })))
+      -- curl was built for another system
+      assert.are.equal(debian, http.caBundle(nil, probe({
+         cainfo = fedora, files = { debian, "/etc/ssl/cert.pem" } })))
+      assert.are.equal("/etc/ssl/cert.pem", http.caBundle(nil, probe({
+         cainfo = "", files = { "/etc/ssl/cert.pem" } })))
+      assert.is_nil(http.caBundle(nil, probe({})))
+      assert.is_nil(select(2, http.caBundle(nil, probe({}))))
+   end)
+
+   it("changes nothing on Windows", function()
+      assert.is_nil(http.caBundle(nil, probe({
+         windows = true, files = { debian } })))
+      env.CURL_CA_INFO = "C:/OneLuaPro/ca.pem"
+      assert.are.equal("C:/OneLuaPro/ca.pem", http.caBundle(nil, probe({
+         windows = true })))
+   end)
+
+   it("asks curl when no probe is given", function()
+      local ca = http.caBundle()
+      assert.is_true(ca == nil or type(ca) == "string")
+   end)
+end)
+
 local function startServer()
    local exe = luv.exepath()
    local cmd = string.format('"%s" "spec/support/server.lua"', exe)
@@ -230,6 +305,24 @@ describe("core.http", function()
       assert.has_error(function()
             client:request({ url = "http://x", source = {} })
       end)
+   end)
+
+   it("reports a bad CA bundle as Certificate", function()
+      -- curl reads the bundle before the TLS handshake, so the plain
+      -- test server is enough
+      local ca = "no-such-dir/no-such-ca.pem"
+      local c = http.new({ provider = "test", caInfo = ca, retries = 2,
+                           sleep = function(s) sleeps[#sleeps + 1] = s end })
+      local r, msg, info = c:request({
+         url = base:gsub("^http:", "https:") .. "/bytes/3",
+         idempotent = true })
+      c:close()
+      assert.is_nil(r)
+      assert.are.equal("Certificate", info.kind)
+      assert.are.equal("SSL_CACERT_BADFILE", info.code)
+      assert.is_false(info.retryable)
+      assert.are.equal(0, #sleeps)
+      assert.is_truthy(msg:find(ca, 1, true))
    end)
 
    it("has a shared default client", function()

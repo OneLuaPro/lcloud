@@ -248,7 +248,7 @@ Backend.__index = Backend
 --- Make a backend object.
 -- @tab[opt] cfg the settings, see the module description; without it,
 -- the environment
--- @tab[opt] opts `proxy`, `timeout` and `retries` for `core.http`
+-- @tab[opt] opts `proxy`, `caInfo`, `timeout` and `retries` for `core.http`
 -- @treturn ?tab the backend object; without `cfg` and without
 -- credentials in the environment `nil, msg, info` with kind `Auth`
 -- and code `NoCredentials`
@@ -274,7 +274,8 @@ function M.new(cfg, opts)
    b.limits = util.copy(M.limits)
    b.masker = errors.newMasker()
    b.http = http.new({ provider = "azure", proxy = opts.proxy,
-                       timeout = opts.timeout, retries = opts.retries })
+                       caInfo = opts.caInfo, timeout = opts.timeout,
+                       retries = opts.retries })
 
    local account, endpoint = cfg.accountName, cfg.endpoint
    if cfg.connectionString then

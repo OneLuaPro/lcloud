@@ -79,6 +79,10 @@ test this field</td></tr>
 <tr><td><code>Transport</code></td>
 <td>connection, DNS, TLS or proxy failed</td>
 <td>yes</td><td></td><td></td></tr>
+<tr><td><code>Certificate</code></td>
+<td>the certificate of the service is not trusted, or the CA bundle
+is missing or bad (see @{02-credentials.md|Credentials})</td>
+<td>no</td><td></td><td></td></tr>
 <tr><td><code>Aborted</code></td>
 <td>the progress function returned <code>false</code></td>
 <td>no</td><td></td><td></td></tr>
@@ -86,6 +90,10 @@ test this field</td></tr>
 <td>the provider or the credentials cannot do this</td>
 <td>no</td><td></td><td></td></tr>
 </table>
+
+`Timeout`, `Transport` and `Certificate` come from curl; their code is
+curl's name of the error, such as `OPERATION_TIMEDOUT`,
+`PEER_FAILED_VERIFICATION` or `SSL_CACERT_BADFILE`.
 
 Failures of local files have `provider = "local"` and the kind
 `NotFound`, `AccessDenied` or `Invalid`, with the code `ReadError`,

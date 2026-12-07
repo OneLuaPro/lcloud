@@ -6,9 +6,8 @@
 -- The client suppresses the headers curl adds on its own
 -- (`Content-Type`, `Expect`, `Accept`), which would break signatures,
 -- and sends the path as is, `.` and `..` segments included. It sets
--- the CA bundle (`CURL_CA_INFO` or `CURL_CA_BUNDLE`), the proxy, time
--- limits and buffer sizes, and returns response headers with
--- lower-case names.
+-- the CA bundle (see `caBundle`), the proxy, time limits and buffer
+-- sizes, and returns response headers with lower-case names.
 --
 -- Internal module.
 -- @module lcloud.core.http
@@ -35,6 +34,81 @@ M.defaults = {
    maxDelay = 30,
 }
 
+-- -------------------------------------------------------------------
+-- CA bundle
+
+--- Bundle files of the common systems, in the order they are tried
+-- when curl knows none (the list of Go's crypto/x509).
+-- @table caFiles
+M.caFiles = {
+   "/etc/ssl/certs/ca-certificates.crt",    -- Debian, Ubuntu, Gentoo
+   "/etc/pki/tls/certs/ca-bundle.crt",      -- Fedora, RHEL 6
+   "/etc/ssl/ca-bundle.pem",                -- openSUSE
+   "/etc/pki/tls/cacert.pem",               -- OpenELEC
+   "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", -- RHEL 7
+   "/etc/ssl/cert.pem",                     -- Alpine, macOS
+}
+
+-- io.open also opens a directory on Linux and macOS, so this finds
+-- the capath of curl too; do not narrow it to regular files
+local function exists(path)
+   local f = io.open(path, "rb")
+   if f then f:close() end
+   return f ~= nil
+end
+
+local isWindows = package.config:sub(1, 1) == "\\"
+
+-- what curl and the system report, asked once per process; Windows
+-- needs no answer from curl, see caBundle
+local probed
+local function curlProbe()
+   if probed then return probed end
+   local vi = {}
+   if not isWindows then
+      local ok, v = pcall(cURL.version_info)
+      if ok and type(v) == "table" then vi = v end
+   end
+   probed = { windows = isWindows, cainfo = vi.cainfo,
+              capath = vi.capath, exists = exists }
+   return probed
+end
+
+--- The CA bundle that a client hands to curl.
+--
+-- The first of these wins:
+--
+-- 1. `caInfo`, the file the caller names;
+-- 2. the variable `CURL_CA_INFO`, then `CURL_CA_BUNDLE`;
+-- 3. nothing, when curl was built with a bundle file or directory
+--    that exists, as a libcurl of a Linux distribution is;
+-- 4. outside Windows, the first file of `caFiles` that exists.
+--
+-- Otherwise nothing is set, and curl does what it was built to do
+-- (on Windows, OneLuaPro sets `CURL_CA_INFO`).
+-- @string[opt] caInfo the bundle the caller names
+-- @tab[opt] probe replaces what curl and the system report (for
+-- tests): `windows`, `cainfo`, `capath` and `exists(path)`
+-- @treturn ?string the bundle file to set; `nil` leaves it to curl
+-- @treturn ?string with step 3, the bundle file or directory that
+-- curl uses, for messages
+function M.caBundle(caInfo, probe)
+   if caInfo then return caInfo end
+   local v = util.var("CURL_CA_INFO") or util.var("CURL_CA_BUNDLE")
+   if v then return v end
+   probe = probe or curlProbe()
+   if probe.windows then return nil end
+   local function found(p)
+      return type(p) == "string" and p ~= "" and probe.exists(p)
+   end
+   if found(probe.cainfo) then return nil, probe.cainfo end
+   if found(probe.capath) then return nil, probe.capath end
+   for _, f in ipairs(M.caFiles) do
+      if probe.exists(f) then return f end
+   end
+   return nil
+end
+
 local Client = {}
 Client.__index = Client
 
@@ -45,7 +119,7 @@ Client.__index = Client
 -- `http_proxy`, `https_proxy` and `no_proxy`
 -- @int[opt] opts.timeout see `defaults`
 -- @int[opt] opts.retries see `defaults`
--- @string[opt] opts.caInfo CA bundle file; default from the environment
+-- @string[opt] opts.caInfo CA bundle file; see `caBundle`
 -- @func[opt] opts.sleep replaces `util.sleep` (for tests)
 -- @treturn tab client
 function M.new(opts)
@@ -59,8 +133,8 @@ function M.new(opts)
    c.uploadBufferSize = opts.uploadBufferSize
       or M.defaults.uploadBufferSize
    c.maxDelay = opts.maxDelay or M.defaults.maxDelay
-   c.caInfo = opts.caInfo or util.var("CURL_CA_INFO")
-      or util.var("CURL_CA_BUNDLE")
+   -- caUsed only names the bundle of curl in messages
+   c.caInfo, c.caUsed = M.caBundle(opts.caInfo)
    c.sleep = opts.sleep or util.sleep
    return c
 end
@@ -214,6 +288,11 @@ function Client:once(req)
          return stop[1], stop[2], stop[3], sunk
       end
       local _, msg, info = errors.fromCurl(err, self.provider)
+      if info.kind == "Certificate" then
+         msg = msg .. " (CA bundle: "
+            .. (self.caInfo or self.caUsed or "the default of curl")
+            .. "; if the CA is missing, set caInfo or CURL_CA_INFO)"
+      end
       return nil, msg, info, sunk
    end
    status = e:getinfo_response_code()

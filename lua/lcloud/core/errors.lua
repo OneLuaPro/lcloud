@@ -12,7 +12,8 @@
 -- * `requestId`: the provider's request id, for support
 --
 -- Backends map codes and statuses to a kind; the core does it for
--- `Timeout`, `Transport` and `Aborted` from the curl errors.
+-- `Timeout`, `Transport`, `Certificate` and `Aborted` from the curl
+-- errors.
 -- @module lcloud.core.errors
 
 local M = {}
@@ -29,6 +30,7 @@ M.kinds = {
    Server = true,        -- failure at the provider (5xx)
    Timeout = true,       -- time limit hit
    Transport = true,     -- connection, DNS, TLS, proxy
+   Certificate = false,  -- TLS certificate not trusted, CA bundle bad
    Aborted = false,      -- aborted by a progress function
    NotSupported = false, -- the provider cannot do this
 }
@@ -97,10 +99,12 @@ end
 local curlKinds = {
    OPERATION_TIMEDOUT = { "Timeout", true },
    ABORTED_BY_CALLBACK = { "Aborted", false },
-   PEER_FAILED_VERIFICATION = { "Transport", false },
-   SSL_CACERT = { "Transport", false },
-   SSL_CACERT_BADFILE = { "Transport", false },
-   SSL_CERTPROBLEM = { "Transport", false },
+   PEER_FAILED_VERIFICATION = { "Certificate", false },
+   SSL_CACERT = { "Certificate", false },
+   SSL_CACERT_BADFILE = { "Certificate", false },
+   SSL_CERTPROBLEM = { "Certificate", false },
+   SSL_ISSUER_ERROR = { "Certificate", false },
+   SSL_CRL_BADFILE = { "Certificate", false },
    URL_MALFORMAT = { "Invalid", false },
    UNSUPPORTED_PROTOCOL = { "Invalid", false },
    WRITE_ERROR = { "Transport", false },

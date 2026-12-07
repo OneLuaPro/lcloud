@@ -60,7 +60,26 @@ describe("core.errors", function()
       assert.are.equal("Aborted", info.kind)
       _, _, info = errors.fromCurl(
          "[CURL-EASY][PEER_FAILED_VERIFICATION] bad cert (60)", "s3")
+      assert.are.equal("Certificate", info.kind)
+      assert.are.equal("PEER_FAILED_VERIFICATION", info.code)
       assert.is_false(info.retryable)
+   end)
+
+   it("maps every certificate error of curl to Certificate", function()
+      for _, name in ipairs({ "PEER_FAILED_VERIFICATION", "SSL_CACERT",
+                              "SSL_CACERT_BADFILE", "SSL_CERTPROBLEM",
+                              "SSL_ISSUER_ERROR", "SSL_CRL_BADFILE" }) do
+         local _, _, info = errors.fromCurl(
+            "[CURL-EASY][" .. name .. "] certificate (1)", "gcs")
+         assert.are.equal("Certificate", info.kind, name)
+         assert.are.equal(name, info.code)
+         assert.is_false(info.retryable)
+      end
+      -- other TLS failures stay Transport and are repeated
+      local _, _, info = errors.fromCurl(
+         "[CURL-EASY][SSL_CONNECT_ERROR] handshake (35)", "s3")
+      assert.are.equal("Transport", info.kind)
+      assert.is_true(info.retryable)
    end)
 
    it("masks secrets", function()

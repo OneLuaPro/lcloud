@@ -284,7 +284,7 @@ Backend.__index = Backend
 -- A derived backend passes `flavor` (see `flavor`) and always a
 -- `cfg`; the environment variables are those of AWS only.
 -- @tab[opt] cfg credentials and settings
--- @tab[opt] opts `proxy`, `timeout` and `retries` for `http.new`
+-- @tab[opt] opts `proxy`, `caInfo`, `timeout` and `retries` for `http.new`
 -- @tab[opt] flavor for derived backends only, default `M.flavor`
 -- @treturn ?tab the backend object
 -- @treturn ?string message, when the environment has no credentials
@@ -347,7 +347,8 @@ function M.new(cfg, opts, flavor)
    b.masker:add(cfg.secret)
    b.masker:add(cfg.sessionToken)
    b.http = http.new({ provider = who, proxy = opts.proxy,
-                       timeout = opts.timeout, retries = opts.retries })
+                       caInfo = opts.caInfo, timeout = opts.timeout,
+                       retries = opts.retries })
    return b
 end
 

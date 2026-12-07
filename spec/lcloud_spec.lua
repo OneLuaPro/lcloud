@@ -104,8 +104,21 @@ describe("lcloud", function()
          for _, o in ipairs({
                { chunkSize = "8M" }, { chunkSize = 0 }, { timeout = "60" },
                { timeout = 0 }, { timeout = 0.5 }, { retries = -1 },
-               { retries = 1.5 }, { maxReadBytes = {} }, { proxy = 1 } }) do
+               { retries = 1.5 }, { maxReadBytes = {} }, { proxy = 1 },
+               { caInfo = true } }) do
             assert.has_error(function() lcloud.new(o) end)
+         end
+      end)
+
+      it("hands caInfo to the HTTP client of every backend", function()
+         local ca = "/etc/my-ca.pem"
+         local fresh = lcloud.new({ caInfo = ca })
+         assert(fresh:auth("s3", { keyId = "AKID", secret = "x" }))
+         assert(fresh:auth("gcs", { keyId = "GOOG", secret = "x" }))
+         assert(fresh:auth("azure", { accountName = "acct",
+                                      accountKey = "a2V5" }))
+         for _, p in ipairs({ "s3", "gcs", "azure" }) do
+            assert.are.equal(ca, fresh.backends[p].http.caInfo, p)
          end
       end)
 
