@@ -627,6 +627,230 @@ describe("s3 specifics", function()
       end)
    end)
 
+   describe("a lost answer to the completion", function()
+      local P1 = string.rep("a", 5 * 1024 * 1024)
+      local P2 = "the last part"
+
+      -- an upload of two parts, ready to complete
+      local function upload(key)
+         local h = assert(b:mpCreate(BUCKET, key, {}))
+         assert(b:mpPart(h, 1, stream.stringSource(P1)))
+         assert(b:mpPart(h, 2, P2))
+         return h
+      end
+
+      -- the first completion goes through on the server, but what comes
+      -- back is the answer to a repeat: NoSuchUpload; change(object)
+      -- may alter the object before the answer
+      local function finishedButLost(key, change)
+         fake:inject(function(req, r)
+               fake:route(r, req, r.body)
+               if change then change(fake.buckets[BUCKET].objects[key]) end
+               return fake:error(404, "NoSuchUpload", "The specified"
+                                    .. " upload does not exist.")
+         end)
+      end
+
+      local function heads()
+         local n = 0
+         for _, r in ipairs(fake.requests) do
+            if r.method == "HEAD" then n = n + 1 end
+         end
+         return n
+      end
+
+      local function md5Hex(s) return crypto.hex(crypto.md5(s)) end
+      local multipartEtag = crypto.hex(crypto.md5(
+                                          crypto.md5(P1) .. crypto.md5(P2)))
+         .. "-2"
+
+      it("succeeds when the object of the parts is there", function()
+         local h = upload("lost.bin")
+         finishedButLost()
+         local r = assert(b:mpComplete(h))
+         assert.are.equal(multipartEtag, r.etag)
+         assert.are.equal(1, heads())
+         assert.are.equal(P1 .. P2, b:get(BUCKET, "lost.bin"))
+      end)
+
+      it("keeps NoSuchUpload when there is no object", function()
+         local h = upload("gone.bin")
+         fake:inject(function()
+               return fake:error(404, "NoSuchUpload", "The specified"
+                                    .. " upload does not exist.")
+         end)
+         local info = failure("NotFound", b:mpComplete(h))
+         assert.are.equal("NoSuchUpload", info.code)
+         assert.are.equal(1, heads())
+      end)
+
+      it("keeps NoSuchUpload when the size differs", function()
+         local h = upload("size.bin")
+         finishedButLost("size.bin", function(o) o.data = o.data .. "x" end)
+         local info = failure("NotFound", b:mpComplete(h))
+         assert.are.equal("NoSuchUpload", info.code)
+      end)
+
+      it("keeps NoSuchUpload when the ETag differs", function()
+         local h = upload("etag.bin")
+         -- someone else wrote the same size in one PUT
+         finishedButLost("etag.bin", function(o) o.etag = md5Hex(P1 .. P2) end)
+         local info = failure("NotFound", b:mpComplete(h))
+         assert.are.equal("NoSuchUpload", info.code)
+      end)
+
+      it("goes by size and time without MD5 part ETags", function()
+         local function kmsUpload(key, age)
+            local h = upload(key)
+            -- SSE-KMS: the part ETags are no MD5 of the data
+            h.etags[1], h.etags[2] = '"kms-1"', '"kms-2"'
+            fake:inject(function()
+                  local u = next(fake.buckets[BUCKET].uploads)
+                  fake.buckets[BUCKET].uploads[u] = nil
+                  fake.buckets[BUCKET].objects[key] = {
+                     data = P1 .. P2, etag = "opaque", metadata = {},
+                     contentType = "application/octet-stream",
+                     mtime = fake:now() - age }
+                  return fake:error(404, "NoSuchUpload", "The specified"
+                                       .. " upload does not exist.")
+            end)
+            return h
+         end
+         -- written before the upload started: not ours
+         local info = failure("NotFound",
+                              b:mpComplete(kmsUpload("old.bin", 120)))
+         assert.are.equal("NoSuchUpload", info.code)
+         -- written after the start
+         local r = assert(b:mpComplete(kmsUpload("new.bin", 0)))
+         assert.are.equal("opaque", r.etag)
+      end)
+
+      it("takes the start from the clock of the server", function()
+         -- the clock of the server is an hour ahead of the local one
+         fake.skew = 3600
+         local h = upload("skew.bin")
+         assert.is_true(h.started > os.time() + 3000)
+         finishedButLost()
+         assert(b:mpComplete(h))
+      end)
+
+      it("does not check when the completion fails otherwise",
+         function()
+            local h = upload("other.bin")
+            fake:inject(function()
+                  return fake:error(400, "InvalidPart", "One or more of"
+                                       .. " the specified parts could not"
+                                       .. " be found.")
+            end)
+            failure("Invalid", b:mpComplete(h))
+            assert.are.equal(0, heads())
+      end)
+   end)
+
+   describe("deleteTree", function()
+      -- objects straight into the fake, without requests
+      local function fill(keys)
+         for _, key in ipairs(keys) do
+            fake.buckets[BUCKET].objects[key] = {
+               data = "x", etag = crypto.hex(crypto.md5("x")),
+               mtime = os.time(), contentType = "text/plain",
+               metadata = {} }
+         end
+      end
+
+      local function posts()
+         local out = {}
+         for _, r in ipairs(fake.requests) do
+            if r.method == "POST" and r.query.delete then
+               out[#out + 1] = r
+            end
+         end
+         return out
+      end
+
+      it("deletes in batches of at most 1000 keys", function()
+         local keys = {}
+         for i = 1, 2500 do keys[i] = string.format("t/%04d", i) end
+         keys[#keys + 1] = "t/sub/a & <b>.txt"
+         keys[#keys + 1] = "t/"
+         fill(keys)
+         fill({ "keep/t/1", "t.txt" })
+         assert.is_true(b:deleteTree(BUCKET, "t/"))
+         local p = posts()
+         assert.are.equal(3, #p)
+         for _, r in ipairs(p) do
+            assert.is_true(r.idempotent)
+            assert.is_string(r.headers["content-md5"])
+            assert.is_truthy(r.body:find("<Quiet>true</Quiet>", 1, true))
+         end
+         local left = {}
+         for key in pairs(fake.buckets[BUCKET].objects) do
+            left[#left + 1] = key
+         end
+         table.sort(left)
+         assert.are.same({ "keep/t/1", "t.txt" }, left)
+      end)
+
+      it("deletes a whole bucket with an empty prefix", function()
+         fill({ "a", "b/c" })
+         assert.is_true(b:deleteTree(BUCKET, ""))
+         assert.is_nil(next(fake.buckets[BUCKET].objects))
+      end)
+
+      it("sends nothing to delete for an empty prefix", function()
+         assert.is_true(b:deleteTree(BUCKET, "nothing/"))
+         assert.are.equal(0, #posts())
+      end)
+
+      it("deletes a key that XML cannot carry on its own", function()
+         fill({ "c/bell\7.txt", "c/plain.txt" })
+         assert.is_true(b:deleteTree(BUCKET, "c/"))
+         assert.is_nil(next(fake.buckets[BUCKET].objects))
+         assert.are.equal(1, #posts())
+         assert.is_falsy(posts()[1].body:find("bell", 1, true))
+      end)
+
+      it("names the keys that were not deleted", function()
+         fill({ "f/a", "f/b", "f/c" })
+         fake.deleteErrors = { ["f/b"] = "AccessDenied" }
+         local info, msg = failure("AccessDenied", b:deleteTree(BUCKET, "f/"))
+         assert.are.equal("AccessDenied", info.code)
+         assert.is_truthy(msg:find("1 of 3", 1, true), msg)
+         assert.is_truthy(msg:find("f/b", 1, true), msg)
+         assert.are.same({ { key = "f/b", code = "AccessDenied",
+                             message = "message of AccessDenied" } },
+                         info.failed)
+         assert.is_nil(fake.buckets[BUCKET].objects["f/a"])
+         assert.is_table(fake.buckets[BUCKET].objects["f/b"])
+      end)
+
+      it("passes a failure of the listing on", function()
+         failure("NotFound", b:deleteTree("no-bucket", "x/"))
+      end)
+
+      it("serves fs:rm with recursive", function()
+         fill({ "api/a", "api/b/c" })
+         local saved = package.loaded["lcloud.core.http"]
+         package.loaded["lcloud.core.http"] = fake.http
+         package.loaded["lcloud.backend.s3"] = nil
+         local ok, err = pcall(function()
+               local fs = require("lcloud").new()
+               assert(fs:auth("s3", awsCfg()))
+               assert.is_true(fs:rm("s3://" .. BUCKET .. "/api",
+                                    { recursive = true }))
+         end)
+         package.loaded["lcloud.core.http"] = saved
+         package.loaded["lcloud.backend.s3"] = nil
+         assert(ok, err)
+         assert.is_nil(next(fake.buckets[BUCKET].objects))
+         assert.are.equal(1, #posts())
+      end)
+
+      it("refuses a prefix without a trailing slash", function()
+         assert.has_error(function() b:deleteTree(BUCKET, "t") end)
+      end)
+   end)
+
    describe("misuse", function()
       it("raises errors for wrong arguments", function()
          assert.has_error(function() b:head(nil, "k") end)

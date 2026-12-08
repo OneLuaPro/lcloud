@@ -104,12 +104,23 @@ M.kindOfCode = kindOfCode
 -- @field kindOfCode error codes and their `kind`
 -- @field metaPrefixes response header prefixes of user metadata
 -- @field requestIdHeaders response headers with the request id
+-- @field bulkDelete whether the service has `DeleteObjects`
+-- (`POST ?delete`); without it `deleteTree` sends one `DELETE` per
+-- object
+-- @field multipartEtag whether the ETag of a multipart object is
+-- `md5(md5(part 1) .. md5(part 2) ..)-N`, as with AWS; `mpComplete`
+-- relies on it to recognize its own upload
 M.flavor = {
    provider = "s3",
    kindOfCode = kindOfCode,
    metaPrefixes = { "x-amz-meta-" },
    requestIdHeaders = { "x-amz-request-id" },
+   bulkDelete = true,
+   multipartEtag = true,
 }
+
+--- Most keys of one `DeleteObjects` request.
+M.maxBulkDelete = 1000
 
 -- -------------------------------------------------------------------
 -- Signature Version 4
@@ -631,6 +642,99 @@ function Backend:delete(bucket, key)
    return true
 end
 
+-- remove keys with one DeleteObjects request; keys with characters
+-- that XML 1.0 cannot carry go one by one
+function Backend:deleteBatch(bucket, keys)
+   local objects, single = {}, {}
+   for _, k in ipairs(keys) do
+      if k:find("[\0\1-\8\11\12\14-\31\r]") then
+         single[#single + 1] = k
+      else
+         objects[#objects + 1] = xml.node("Object", { xml.node("Key", k) })
+      end
+   end
+   for _, k in ipairs(single) do
+      local ok, msg, info = self:delete(bucket, k)
+      if not ok then return nil, msg, info end
+   end
+   if #objects == 0 then return true end
+   table.insert(objects, 1, xml.node("Quiet", "true"))
+   local body = xml.write(xml.node("Delete", objects), true)
+   local res, msg, info = self:callXml({
+         method = "POST", bucket = bucket, query = { delete = true },
+         idempotent = true, body = body,
+         headers = { ["Content-Type"] = "application/xml",
+                     ["Content-MD5"] = crypto.base64(crypto.md5(body)) } },
+      "DeleteResult")
+   if not res then return nil, msg, info end
+   -- in quiet mode the result names only the keys that failed
+   local failed = {}
+   for _, e in ipairs(xml.all(res, "Error")) do
+      local code = xml.text(e, "Code")
+      if code ~= "NoSuchKey" then
+         failed[#failed + 1] = { key = xml.text(e, "Key"), code = code,
+                                 message = xml.text(e, "Message") }
+      end
+   end
+   if #failed == 0 then return true end
+   local first = failed[1]
+   return self:fail(string.format(
+                       "%s: %d of %d objects not deleted; first %s: %s: %s",
+                       self.provider, #failed, #objects - 1,
+                       tostring(first.key), tostring(first.code),
+                       tostring(first.message)),
+                    { kind = self.flavor.kindOfCode[first.code]
+                         or "Server",
+                      code = first.code, status = 200, failed = failed })
+end
+
+--- Delete everything below a prefix.
+--
+-- With `DeleteObjects` (AWS S3) the keys of each page of the listing
+-- go in one request, up to 1000 at a time. A service without it (Cloud
+-- Storage) gets one `DELETE` per object, in descending key order once
+-- the listing is complete, so children go before their parents (a
+-- bucket with a hierarchical namespace keeps no empty folders). A key
+-- that failed is named in the message; `info.failed` lists all of them
+-- as `{key, code, message}`.
+-- @string bucket
+-- @string prefix ends in `/`, or `""` for the whole bucket
+-- @treturn ?bool `true`
+-- @treturn ?string message
+-- @treturn ?tab info
+function Backend:deleteTree(bucket, prefix)
+   checkBucket(self, bucket)
+   if type(prefix) ~= "string"
+      or (prefix ~= "" and prefix:sub(-1) ~= "/") then
+      error(self.provider .. ": deleteTree needs a prefix ending in '/'",
+            2)
+   end
+   local token, all = nil, {}
+   repeat
+      local page, msg, info = self:list(bucket, prefix, {
+                                           token = token,
+                                           maxKeys = M.maxBulkDelete })
+      if not page then return nil, msg, info end
+      local keys = {}
+      for i, item in ipairs(page.items) do keys[i] = item.key end
+      if not self.flavor.bulkDelete then
+         table.move(keys, 1, #keys, #all + 1, all)
+      elseif #keys > 0 then
+         local ok
+         ok, msg, info = self:deleteBatch(bucket, keys)
+         if not ok then return nil, msg, info end
+      end
+      token = page.next
+   until not token
+   -- one at a time: children first
+   table.sort(all, function(x, y) return x > y end)
+   for _, k in ipairs(all) do
+      local ok, msg, info = self:delete(bucket, k)
+      if not ok then return nil, msg, info end
+   end
+   return true
+end
+
 -- decode a key of a listing with encoding-type=url (like
 -- application/x-www-form-urlencoded: "+" is a space)
 local function urlDecode(s)
@@ -724,17 +828,19 @@ function Backend:mpCreate(bucket, key, o)
    checkBucket(self, bucket)
    checkKey(self, key)
    o = o or {}
-   local res, msg, info = self:callXml({
+   local res, hdr, info = self:callXml({
          method = "POST", bucket = bucket, key = key,
          query = { uploads = true }, headers = objectHeaders(self, o) },
       "InitiateMultipartUploadResult")
-   if not res then return nil, msg, info end
+   if not res then return nil, hdr, info end
    local id = xml.text(res, "UploadId")
    if not id or id == "" then
       return self:fail(self.provider .. ": no UploadId in the response",
                        { kind = "Server", code = "BadResponse" })
    end
-   return { bucket = bucket, key = key, id = id, etags = {} }
+   -- the start by the clock of the server, see mpComplete
+   return { bucket = bucket, key = key, id = id, etags = {}, sizes = {},
+            started = util.parseHttpDate(hdr["date"]) }
 end
 
 local function checkHandle(self, h)
@@ -775,13 +881,55 @@ function Backend:mpPart(h, n, src, progress)
                          requestId = self:requestIdOf(hdr) })
    end
    h.etags[n] = etag
+   h.sizes = h.sizes or {}
+   h.sizes[n] = type(src) == "string" and #src or src.size
    return true
+end
+
+-- whether the object of a finished upload is there, after a repeated
+-- CompleteMultipartUpload answered NoSuchUpload: the answer to an
+-- earlier attempt that did finish may have been lost
+function Backend:confirmComplete(h, numbers)
+   local total = 0
+   for _, n in ipairs(numbers) do
+      local size = h.sizes and h.sizes[n]
+      if not size then return nil end
+      total = total + size
+   end
+   local st = self:head(h.bucket, h.key)
+   if not st or st.size ~= total then return nil end
+   local md5s, etag = {}, (st.etag or ""):lower()
+   for i, n in ipairs(numbers) do
+      local e = unquote(h.etags[n]):lower()
+      if not e:match("^" .. ("%x"):rep(32) .. "$") then
+         md5s = nil
+         break
+      end
+      md5s[i] = crypto.unhex(e)
+   end
+   if md5s and self.flavor.multipartEtag then
+      -- the ETag of exactly these parts
+      local want = crypto.hex(crypto.md5(table.concat(md5s))) .. "-"
+         .. #numbers
+      if etag ~= want then return nil end
+   elseif not (h.started and st.modification
+               and st.modification >= h.started) then
+      -- without MD5 ETags (SSE-KMS): the size and a time after the
+      -- start, both by the clock of the server
+      return nil
+   end
+   return { etag = st.etag }
 end
 
 --- Finish a multipart upload.
 --
 -- The request is idempotent: a failure that may pass, also a 200 with
--- an error document, is repeated, as AWS recommends.
+-- an error document, is repeated, as AWS recommends. When a repeat
+-- answers `NoSuchUpload`, an earlier attempt may have finished with
+-- its answer lost; a `HEAD` then checks for the object: its size must
+-- be the sum of the parts and its ETag the multipart ETag of the
+-- parts (without MD5 part ETags: a time of change after the start of
+-- the upload). If so, the call succeeds with that ETag.
 -- @tab h the handle from `mpCreate`
 -- @treturn ?tab `{etag}`
 -- @treturn ?string message
@@ -802,7 +950,13 @@ function Backend:mpComplete(h)
          headers = { ["Content-Type"] = "application/xml" },
          body = xml.write(xml.node("CompleteMultipartUpload", parts)) },
       "CompleteMultipartUploadResult")
-   if not res then return nil, msg, info end
+   if not res then
+      if info.code == "NoSuchUpload" then
+         local done = self:confirmComplete(h, numbers)
+         if done then return done end
+      end
+      return nil, msg, info
+   end
    return { etag = unquote(xml.text(res, "ETag")) }
 end
 

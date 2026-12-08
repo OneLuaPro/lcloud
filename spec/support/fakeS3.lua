@@ -8,9 +8,10 @@
 -- fails here.
 --
 -- It knows the requests the backend needs: PUT, GET (also ranges), HEAD
--- and DELETE of objects, ListObjectsV2, CopyObject, the multipart
--- upload (create, part, complete, abort, ListParts) and
--- ListMultipartUploads. It answers in the formats of AWS, with
+-- and DELETE of objects, ListObjectsV2, CopyObject, DeleteObjects, the
+-- multipart upload (create, part, complete, abort, ListParts) and
+-- ListMultipartUploads. Every answer carries a `Date`; `fake.skew`
+-- moves the clock of the fake. It answers in the formats of AWS, with
 -- `x-amz-request-id` and quoted ETags.
 --
 --     local fake = fakeS3.new{keyId = ..., secret = ..., region = ...,
@@ -188,11 +189,17 @@ end
 function Fake:ok(status, headers, body)
    headers = headers or {}
    headers["x-amz-request-id"] = self:requestId()
+   headers["date"] = headers["date"] or util.httpDate(self:now())
    return status, headers, body or ""
 end
 
 ----------------------------------------------------------------------
 -- authentication
+
+-- the clock of the fake, moved by `skew` seconds
+function Fake:now()
+   return os.time() + (self.skew or 0)
+end
 
 -- which bucket and key a request names, and how
 function Fake:locate(host, path)
@@ -475,6 +482,51 @@ function Fake:listObjects(bucket, q)
                   xml.write(xml.node("ListBucketResult", kids), true))
 end
 
+-- DeleteObjects: the keys of the body go; in quiet mode the answer
+-- names only the keys that failed. `fake.deleteErrors` maps a key to
+-- the code of a failure for it.
+function Fake:deleteObjects(bucket, headers, body)
+   if self.noBulkDelete then
+      return self:error(501, "NotImplemented", "A header or query you"
+                           .. " provided implies functionality that is"
+                           .. " not implemented.")
+   end
+   local md5 = headerOf(headers, "content-md5")
+   if not md5 then
+      return self:error(400, "InvalidRequest", "Missing required header"
+                           .. " for this request: Content-MD5")
+   end
+   if md5 ~= crypto.base64(crypto.md5(body or "")) then
+      return self:error(400, "BadDigest", "The Content-MD5 you specified"
+                           .. " did not match what we received.")
+   end
+   local doc = xml.parse(body or "")
+   local del = doc and xml.find(doc, "Delete")
+   local objects = xml.all(del, "Object")
+   if not del or #objects == 0 or #objects > 1000 then
+      return self:error(400, "MalformedXML", "The XML you provided was"
+                           .. " not well-formed")
+   end
+   local quiet = xml.text(del, "Quiet") == "true"
+   local out = {}
+   for _, obj in ipairs(objects) do
+      local key = xml.text(obj, "Key")
+      local code = (self.deleteErrors or {})[key]
+      if code then
+         out[#out + 1] = xml.node("Error", {
+               xml.node("Key", key), xml.node("Code", code),
+               xml.node("Message", "message of " .. code) })
+      else
+         bucket.objects[key] = nil
+         if not quiet then
+            out[#out + 1] = xml.node("Deleted", { xml.node("Key", key) })
+         end
+      end
+   end
+   return self:ok(200, { ["content-type"] = "application/xml" },
+                  xml.write(xml.node("DeleteResult", out), true))
+end
+
 function Fake:route(r, req, body)
    local q, method = r.query, r.method
    local bucket = self.buckets[r.bucket or ""]
@@ -501,6 +553,8 @@ function Fake:route(r, req, body)
             "ListMultipartUploadsResult", ups), true))
       elseif method == "HEAD" then
          return self:ok(200, {}, "")
+      elseif method == "POST" and q.delete then
+         return self:deleteObjects(bucket, headers, body)
       end
       return self:error(400, "InvalidRequest", "not supported by the fake",
                         method)

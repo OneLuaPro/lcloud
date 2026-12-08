@@ -19,6 +19,7 @@
 -- lcloud_contract/<random>/.
 
 local fakeGcs = require("spec.support.fakeGcs")
+local crypto = require("lcloud.core.crypto")
 local errors = require("lcloud.core.errors")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
@@ -581,6 +582,54 @@ describe("gcs specifics", function()
          assert.has_error(function()
                b:presign(BUCKET, "k", { expires = 7 * 24 * 3600 + 1 })
          end)
+      end)
+   end)
+
+   describe("what it inherits from s3", function()
+      it("recognizes its upload after a lost answer to the completion",
+         function()
+            local p1, p2 = string.rep("g", 5 * 1024 * 1024), "end"
+            local h = assert(b:mpCreate(BUCKET, "lost.bin", {}))
+            assert.is_number(h.started)
+            assert(b:mpPart(h, 1, stream.stringSource(p1)))
+            assert(b:mpPart(h, 2, p2))
+            fake:inject(function(req, r)
+                  fake:route(r, req, r.body)
+                  return fake:error(404, "NoSuchUpload", "No such upload")
+            end)
+            local r = assert(b:mpComplete(h))
+            assert.are.equal(crypto.hex(crypto.md5(crypto.md5(p1)
+                                                   .. crypto.md5(p2)))
+                                .. "-2", r.etag)
+      end)
+
+      it("deletes a tree one object at a time, children first",
+         function()
+            for _, key in ipairs({ "t/", "t/a", "t/b/", "t/b/c", "t/b/c/d",
+                                   "t/z", "keep" }) do
+               assert(b:put(BUCKET, key, "x", {}))
+            end
+            -- pages of two keys: the order must hold across pages
+            local list = b.list
+            b.list = function(self, bucket, prefix, o)
+               o.maxKeys = 2
+               return list(self, bucket, prefix, o)
+            end
+            local before = #fake.requests
+            assert.is_true(b:deleteTree(BUCKET, "t/"))
+            local deleted = {}
+            for i = before + 1, #fake.requests do
+               local r = fake.requests[i]
+               assert.are_not.equal("POST", r.method)
+               if r.method == "DELETE" then
+                  deleted[#deleted + 1] = r.key
+               end
+            end
+            -- a key goes before every key that is a prefix of it
+            assert.are.same({ "t/z", "t/b/c/d", "t/b/c", "t/b/", "t/a",
+                              "t/" }, deleted)
+            assert.is_table(fake.buckets[BUCKET].objects["keep"])
+            assert.is_nil(fake.buckets[BUCKET].objects["t/a"])
       end)
    end)
 

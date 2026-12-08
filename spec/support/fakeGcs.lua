@@ -20,6 +20,7 @@
 -- * a listing names each object's `Generation` and `MetaGeneration`
 --   and uses the namespace `http://doc.s3.amazonaws.com/2006-03-01`
 -- * an object without a type is `application/octet-stream`
+-- * there is no `DeleteObjects` (`POST ?delete`)
 -- * an expired presigned URL is `400 ExpiredToken` (S3: `403`); set
 --   `fake.skew` to move the clock of the fake
 --
@@ -65,6 +66,8 @@ function M.new(cfg)
    f.generation = 1733400000000000
    -- seconds added to the clock of the fake, to test expiry
    f.skew = 0
+   -- the XML API has no DeleteObjects
+   f.noBulkDelete = true
 
    -- an error document of GCS: no request id in body or headers
    function f.error(self, status, code, msg, method)
@@ -81,7 +84,8 @@ function M.new(cfg)
    -- a 2xx answer with the headers of GCS
    function f.ok(self, status, headers, body)
       headers = headers or {}
-      local out = { ["x-guploader-uploadid"] = uploaderId() }
+      local out = { ["x-guploader-uploadid"] = uploaderId(),
+                    date = util.httpDate(self:now()) }
       for k, v in pairs(headers) do
          local name = k:match("^x%-amz%-meta%-(.+)$")
          if name then

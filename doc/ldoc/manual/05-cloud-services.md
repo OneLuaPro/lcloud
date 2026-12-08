@@ -39,6 +39,10 @@ parts than allowed.
   script killed in the middle of one leaves the parts behind. A
   lifecycle rule with the action `AbortIncompleteMultipartUpload`
   (e.g. after one day) on the bucket removes them.
+- `fs:rm` with `recursive = true` deletes up to 1000 objects per
+  request (`DeleteObjects`). The user needs the right
+  `s3:DeleteObject` for each of them; keys that could not be deleted
+  are named in the message, and `info.failed` lists them all.
 
 ## Azure Blob Storage
 
@@ -91,3 +95,5 @@ signed with an HMAC key. What differs from S3:
   a script killed in the middle of one leaves the parts behind. A
   lifecycle rule of the bucket can abort such uploads after a set
   age.
+- The XML API has no request that deletes many objects, so `fs:rm`
+  with `recursive = true` sends one `DELETE` per object.

@@ -35,13 +35,15 @@
 --   multipart  one object of 5 MiB + 1000 bytes in two parts
 --   abort      a multipart upload aborted by the progress function and
 --              cleaned up (about 5 MiB up)
+--   tree       deleteTree of six small objects below a prefix; one
+--              object beside it stays
 --   proxy      put, get and delete through LCLOUD_TEST_PROXY
 --   large      only when named: a file of --size-mb MB (default 100)
 --              up with fs:upload (multipart, progress) and down with
 --              fs:download, compared by SHA-256
 --
 -- Without --scenario, the run moves about 11 MB up and 1 MB down, with
--- about 60 write operations (class A) and 80 reads (class B), well
+-- about 70 write operations (class A) and 85 reads (class B), well
 -- within the Always Free tier (5,000 and 50,000 a month). GCS keeps
 -- the parts of an unfinished multipart upload without a time limit
 -- and bills them, so the end of the run also checks that no upload
@@ -76,6 +78,7 @@ local SCENARIO_LIST = {
    { "s3compat", "the S3 backend against storage.googleapis.com" },
    { "multipart", "an object of 5 MiB + 1000 bytes in two parts" },
    { "abort", "a multipart upload aborted by progress" },
+   { "tree", "deleteTree of a few small objects below a prefix" },
    { "proxy", "put, get, delete through LCLOUD_TEST_PROXY" },
    { "large", "--size-mb MB up and down (only when named)" },
 }
@@ -543,6 +546,20 @@ scenario("multipart", function()
    local r = checkOk("complete", b:mpComplete(h))
    check("etag of a multipart object ends in -2", r
             and tostring(r.etag):match("%-2$") ~= nil, r and r.etag)
+   -- the formula mpComplete relies on after a lost answer
+   local md5s = {}
+   for n = 1, 2 do
+      md5s[n] = crypto.unhex((tostring(h.etags[n]):gsub('"', "")))
+   end
+   local want = crypto.hex(crypto.md5(table.concat(md5s))) .. "-2"
+   check("etag is md5(md5(part 1) .. md5(part 2))-2", r and r.etag == want,
+         r and (tostring(r.etag) .. " instead of " .. want))
+   -- a second completion finds the upload gone and must see the object
+   local again, amsg, ainfo = b:mpComplete(h)
+   checkOk("a repeated completion is recognized as done", again, amsg,
+           ainfo)
+   check("it returns the same etag", again and r
+            and again.etag == r.etag, again and again.etag)
    local st = b:head(bucket, k("mp.bin"))
    check("size on the server", st and st.size == min + 1000,
          st and st.size)
@@ -563,6 +580,23 @@ scenario("abort", function()
    check("mpAbort", b:mpAbort(h) == true)
    checkKind("no object after the abort", "NotFound",
              b:head(bucket, k("ab.bin")))
+end)
+
+scenario("tree", function()
+   local names = { "tree/a.txt", "tree/b c.txt", "tree/x & <y>.txt",
+                   "tree/sub/d.txt", "tree/sub/e.txt", "tree/" }
+   local stored = 0
+   for _, name in ipairs(names) do
+      if b:put(bucket, k(name), "tree", {}) then stored = stored + 1 end
+   end
+   check("six objects below tree/", stored == #names, stored)
+   checkOk("one object beside it", b:put(bucket, k("tree.txt"), "x", {}))
+   checkOk("deleteTree", b:deleteTree(bucket, k("tree/")))
+   local page, msg, inf = b:list(bucket, k("tree/"), {})
+   check("nothing left below tree/", page and #page.items == 0,
+         page and #page.items or describeFailure(msg, inf))
+   check("the object beside it is still there",
+         b:head(bucket, k("tree.txt")) ~= nil)
 end)
 
 scenario("proxy", function()

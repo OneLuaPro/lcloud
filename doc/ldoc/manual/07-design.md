@@ -108,8 +108,9 @@ The API chooses between `put` and the multipart methods from
 <td>a URL; <code>o.expires</code>, <code>o.method</code>; no request
 is sent</td></tr>
 <tr><td><code>deleteTree(bucket, prefix)</code></td>
-<td>optional, for providers with real folders: <code>true</code> once
-everything below <code>prefix</code> is gone</td></tr>
+<td>optional: <code>true</code> once everything below
+<code>prefix</code> is gone; for real folders (Azure) or a delete of
+many objects per request (S3 <code>DeleteObjects</code>)</td></tr>
 </table>
 
 Every method returns `nil, errmsg, info` on a failure of the service
@@ -125,6 +126,15 @@ and raises an error for wrong arguments. In addition:
   `CompleteMultipartUpload`, Azure `Put Block List`). Starting an S3
   multipart upload (`POST ?uploads`) is not idempotent: a repeat
   would leave a second upload open.
+- When a repeated S3 or Cloud Storage `CompleteMultipartUpload`
+  answers `NoSuchUpload`, an earlier attempt may have finished with
+  its answer lost. The backend then checks the object with `HEAD`:
+  the size must be the sum of the parts and the ETag the multipart
+  ETag of the parts (`md5` of the binary part MD5s, then `-N`); if the
+  part ETags are no MD5 (SSE-KMS), a time of change after the start of
+  the upload by the clock of the server takes its place. Azure needs
+  no such check: `Put Block List` names the blocks as `Latest`, so a
+  repeat after a success commits the same content again.
 - The backend maps the provider's code and status to a `kind`;
   something the provider cannot do fails with kind `NotSupported`.
 - Keys, tokens and secrets go into an `errors.newMasker()`, which

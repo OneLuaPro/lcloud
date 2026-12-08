@@ -70,6 +70,9 @@ M.flavor = {
    kindOfCode = kindOfCode,
    metaPrefixes = { "x-goog-meta-", "x-amz-meta-" },
    requestIdHeaders = { "x-guploader-uploadid", "x-amz-request-id" },
+   -- the XML API has no DeleteObjects
+   bulkDelete = false,
+   multipartEtag = true,
 }
 
 local fields = { keyId = true, secret = true, endpoint = true,
