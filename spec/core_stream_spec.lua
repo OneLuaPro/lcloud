@@ -82,6 +82,41 @@ describe("core.stream", function()
       assert.are.equal("ReadError", info.code)
    end)
 
+   it("reports a file without seek by its name", function()
+      -- like a FIFO or a device: open works, seek does not; io.open is
+      -- replaced, so that this runs the same on every system
+      local realOpen = io.open
+      local closed = 0
+      for _, err in ipairs({ "Illegal seek", false }) do
+         -- luacheck: push ignore 122
+         io.open = function()
+            return {
+               seek = function() return nil, err or nil end,
+               close = function() closed = closed + 1 end,
+            }
+         end
+         local ok, size, msg = pcall(stream.fileSize, "pipe")
+         io.open = realOpen
+         -- luacheck: pop
+         assert(ok, size)
+         assert.is_nil(size)
+         assert.are.equal("pipe: " .. (err or "cannot get the size"), msg)
+      end
+      assert.are.equal(2, closed)
+      -- an upload of such a file fails as a local ReadError
+      io.open = function()  -- luacheck: ignore 122
+         return { seek = function() return nil, "Illegal seek" end,
+                  close = function() end }
+      end
+      local ok, src, msg, info = pcall(stream.fileSource, "pipe")
+      io.open = realOpen  -- luacheck: ignore 122
+      assert(ok, src)
+      assert.is_nil(src)
+      assert.are.equal("pipe: Illegal seek", msg)
+      assert.are.equal("local", info.provider)
+      assert.are.equal("ReadError", info.code)
+   end)
+
    it("reports a file sink that cannot be opened", function()
       local sink, msg, info = stream.fileSink("/no/such/dir/file.bin")
       assert.is_nil(sink)

@@ -111,6 +111,11 @@ is sent</td></tr>
 <td>optional: <code>true</code> once everything below
 <code>prefix</code> is gone; for real folders (Azure) or a delete of
 many objects per request (S3 <code>DeleteObjects</code>)</td></tr>
+<tr><td><code>bucketError(bucket)</code></td>
+<td>optional: a message when the backend refuses the bucket name,
+else <code>nil</code>; <code>fs</code> raises it as an error at its
+caller before any other method (S3 and GCS allow only
+<code>A-Z a-z 0-9 . _ -</code>)</td></tr>
 </table>
 
 Every method returns `nil, errmsg, info` on a failure of the service

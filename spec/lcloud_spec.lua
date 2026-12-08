@@ -142,6 +142,31 @@ describe("lcloud", function()
          end
       end)
 
+      it("reports a bucket name the backend refuses at the caller",
+         function()
+            assert(fs:auth("s3", { keyId = "AKID", secret = "x" }))
+            local tmp = tmpFile("x")
+            local bad = "s3://evil.example#/k"
+            -- no tail calls, which would hide the caller
+            for i, fn in ipairs({
+                  function() fs:read(bad) end,
+                  function() fs:write(bad, "x") end,
+                  function() fs:upload(tmp, bad) end,
+                  function() fs:download(bad, tmp) end,
+                  function() fs:exists(bad) end,
+                  function() fs:copy("mem://b/x", bad) end,
+                  function() fs:presign(bad) end,
+                  function() fs:path(bad):stat() end }) do
+               local ok, err = pcall(fn)
+               assert.is_false(ok, "call " .. i)
+               assert.truthy(tostring(err):find("bucket name", 1, true),
+                             err)
+               assert.truthy(tostring(err):find("lcloud_spec", 1, true),
+                             err)
+            end
+            os.remove(tmp)
+      end)
+
       it("reports misuse found by a backend at the caller", function()
          local err = select(2, pcall(function()
                fs:auth("s3", { keyId = "AKID", secret = "x", region = 5 })

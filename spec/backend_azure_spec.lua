@@ -809,6 +809,53 @@ describe("azure backend, offline", function()
          assert.are.equal(n, #fake.requests, "no new request")
       end)
 
+      it("finds its empty blob after a lost answer to the commit",
+         function()
+            -- the commit worked, but its answer was lost: the repeat
+            -- gets 409, or the connection fails; a blob of another
+            -- writer has no mark of ours and stays
+            for _, case in ipairs({ "409", "lost", "other" }) do
+               fake.requests = {}
+               local h
+               local committed = false
+               fake.route = function(rec)
+                  if rec.method == "HEAD" then
+                     if not committed then
+                        return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+                     end
+                     return 200, {
+                        ["content-length"] = "0",
+                        ["last-modified"] = HTTP_DATE, etag = '"0xMINE"',
+                        ["x-ms-meta-lcloudabort"] = case == "other"
+                           and "someone" or h.id }
+                  end
+                  if rec.url:find("comp=blocklist", 1, true) then
+                     committed = true
+                     assert.are.equal(h.id, hdr(rec.headers,
+                                                "x-ms-meta-lcloudabort"))
+                     if case == "lost" then
+                        return nil, "connection reset", errors.info({
+                                  provider = "azure", kind = "Transport" })
+                     end
+                     return 409, { ["x-ms-error-code"] = "BlobAlreadyExists" },
+                        errorXml("BlobAlreadyExists")
+                  end
+                  if rec.method == "DELETE" then return 202, {} end
+                  return 201, {}
+               end
+               h = assert(b:mpCreate("cont", "lost.bin", {}))
+               assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+               assert.is_true(b:mpAbort(h), case)
+               local last = fake.last()
+               if case == "other" then
+                  assert.are_not.equal("DELETE", last.method)
+               else
+                  assert.are.equal("DELETE", last.method, case)
+                  assert.are.equal('"0xMINE"', hdr(last.headers, "If-Match"))
+               end
+            end
+      end)
+
       it("leaves an existing blob alone on abort", function()
          fake.route = function(rec)
             if rec.method == "HEAD" then

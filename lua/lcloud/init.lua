@@ -322,6 +322,10 @@ function Fs:resolve(uri, level)
       error("no credentials for '" .. provider .. "'; call fs:auth('"
                .. provider .. "') first", level)
    end
+   -- a bucket name the backend refuses (e.g. one that would change
+   -- the host name of S3) is a misuse of our caller
+   local bmsg = b.bucketError and b:bucketError(bucket)
+   if bmsg then error(bmsg, level) end
    return b, bucket, key, provider
 end
 

@@ -896,7 +896,9 @@ end
 -- ETag of that commit, so a blob that another writer put there in the
 -- meantime stays; without an ETag the empty blob stays and the abort
 -- fails with code `BadResponse`. When that delete fails, a later
--- abort with the same handle repeats it. An existing blob stays
+-- abort with the same handle repeats it. The commit marks the empty
+-- blob with the metadata `lcloudabort`; when its answer is lost, that
+-- mark shows whether the blob is ours. An existing blob stays
 -- untouched; Azure discards its uncommitted blocks after a week.
 -- @tab h the handle of `mpCreate`
 -- @treturn ?bool `true`
@@ -924,10 +926,20 @@ function Backend:mpAbort(h)
          method = "PUT", container = h.container, key = h.key,
          query = { comp = "blocklist" },
          headers = { ["Content-Type"] = "application/xml",
-                     ["If-None-Match"] = "*" },
+                     ["If-None-Match"] = "*",
+                     -- marks the empty blob as ours, see below
+                     ["x-ms-meta-lcloudabort"] = h.id },
          body = blockList(h) })
-   if not status and info.kind ~= "Conflict" then
-      return nil, rh, info
+   if not status then
+      -- the commit may have worked although its answer was lost: then
+      -- a repeat of it gets 409, or the failure is that of the
+      -- connection; our mark tells our empty blob from another one
+      local mine = self:head(h.container, h.key)
+      if mine and mine.metadata.lcloudabort == h.id and mine.etag then
+         h.emptyEtag = '"' .. mine.etag .. '"'
+         return self:deleteEmpty(h)
+      end
+      if info.kind ~= "Conflict" then return nil, rh, info end
    end
    if status then
       -- only our own empty blob: without its ETag nothing is deleted,

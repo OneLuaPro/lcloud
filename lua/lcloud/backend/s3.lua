@@ -368,18 +368,27 @@ function M.new(cfg, opts, flavor)
    return b
 end
 
-local function checkBucket(self, bucket)
+--- What is wrong with a bucket name, or nil.
+-- In the vhost style the name comes first in the host name, where e.g.
+-- `evil.example#` would send the signed request elsewhere; so only
+-- `A-Z a-z 0-9 . _ -` pass (GCS also allows `_`). `fs` asks this
+-- before it calls a method, so that the error points at its caller.
+-- @string bucket
+-- @treturn ?string the message
+function Backend:bucketError(bucket)
    if type(bucket) ~= "string" or bucket == "" then
-      error(self.provider .. ": bucket must be a non-empty string", 3)
+      return self.provider .. ": bucket must be a non-empty string"
    end
-   -- in the vhost style the name comes first in the host name, where
-   -- e.g. "evil.example#" would send the signed request elsewhere; the
-   -- set covers S3 and GCS (which also allows "_")
    if bucket:find("[^A-Za-z0-9._-]") then
-      error(self.provider .. ": bucket name '" .. bucket
-               .. "' has a character other than A-Z, a-z, 0-9, '.', '_'"
-               .. " or '-'", 3)
+      return self.provider .. ": bucket name '" .. bucket
+         .. "' has a character other than A-Z, a-z, 0-9, '.', '_'"
+         .. " or '-'"
    end
+end
+
+local function checkBucket(self, bucket)
+   local msg = self:bucketError(bucket)
+   if msg then error(msg, 3) end
 end
 
 local function checkKey(self, key)
