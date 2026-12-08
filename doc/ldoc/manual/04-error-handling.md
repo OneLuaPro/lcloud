@@ -48,6 +48,10 @@ repeated the request where it could (see Retries below)</td></tr>
 <td><code>true</code> when a multipart upload failed and removing it
 failed too, so parts may be left at the provider; the message ends in
 <code>; abort failed: ...</code></td></tr>
+<tr><td><code>oldFile</code></td>
+<td>Windows only: the name under which <code>fs:download</code> left
+the existing target when it could neither replace it nor put it back;
+the message ends in <code>; the old file is kept as ...</code></td></tr>
 </table>
 
 ## Kinds

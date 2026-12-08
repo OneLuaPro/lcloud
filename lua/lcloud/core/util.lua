@@ -225,6 +225,24 @@ function M.tmpName()
                         crypto.hex(crypto.random(8)))
 end
 
+--- A free name next to a file, for a file of our own.
+-- `path .. "." .. <12 hex digits> .. suffix`, with random digits from
+-- OpenSSL, so that processes with the same target do not meet. A name
+-- that exists already is skipped: the file of someone else is neither
+-- used nor removed. The file is not created.
+-- @string path
+-- @string suffix e.g. `".lcloud-part"`
+-- @treturn string
+function M.siblingName(path, suffix)
+   local crypto = require("lcloud.core.crypto")
+   while true do
+      local name = path .. "." .. crypto.hex(crypto.random(6)) .. suffix
+      local f = io.open(name, "rb")
+      if not f then return name end
+      f:close()
+   end
+end
+
 --- Make a temporary file for data of the user.
 --
 -- Outside Windows, the file is created at once, empty, readable only

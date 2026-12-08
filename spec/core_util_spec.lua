@@ -33,6 +33,33 @@ describe("core.util", function()
       assert(ok, err)
    end)
 
+   it("names files next to a target without taking existing ones",
+      function()
+         local crypto = require("lcloud.core.crypto")
+         local files = require("spec.support.files")
+         local path = files.tmpFile()
+         local taken = path .. ".000000000000.lcloud-old"
+         local f = assert(io.open(taken, "wb"))
+         f:write("foreign")
+         f:close()
+         -- the first random name is the one that exists
+         local random, n = crypto.random, 0
+         crypto.random = function(k)
+            n = n + 1
+            return string.rep(n == 1 and "\0" or "\1", k)
+         end
+         local ok, name = pcall(util.siblingName, path, ".lcloud-old")
+         crypto.random = random
+         assert(ok, name)
+         assert.are.equal(path .. ".010101010101.lcloud-old", name)
+         assert.is_nil(io.open(name, "rb"))
+         assert.are.equal("foreign", files.readFile(taken))
+         os.remove(taken)
+         -- two calls give two names
+         assert.are_not.equal(util.siblingName(path, ".lcloud-part"),
+                              util.siblingName(path, ".lcloud-part"))
+   end)
+
    it("names temporary files with randomness of its own", function()
       -- scripts with the same seed must not get the same names
       math.randomseed(1)

@@ -152,7 +152,12 @@ describe("lcloud over core.http", function()
          assert.has_error(function()
                fs:download("srv://b/3000000", target, { progress = boom })
          end, "boom")
-         assert.is_nil(files.readFile(target .. ".lcloud-part"))
+         -- the part file has a random name next to the target
+         local dir = target:match("^(.*)[/\\]")
+         local name = target:sub(#dir + 2)
+         for entry in luv.fs_scandir_next, assert(luv.fs_scandir(dir)) do
+            assert.is_nil(entry:find(name .. ".", 1, true), entry)
+         end
          assert.are.equal("old", files.readFile(target))
          os.remove(target)
       end)

@@ -828,8 +828,8 @@ local function replaceFile(part, target)
                                     "WriteError")
       end
       if util.windows then
-         old = target .. ".lcloud-old"
-         os.remove(old)
+         -- a name of our own; a file left by someone else stays
+         old = util.siblingName(target, ".lcloud-old")
          local ok, err = os.rename(target, old)
          if not ok then
             os.remove(part)
@@ -840,7 +840,12 @@ local function replaceFile(part, target)
    local ok, err = os.rename(part, target)
    if not ok then
       os.remove(part)
-      if old then os.rename(old, target) end
+      if old and not os.rename(old, target) then
+         -- the old file has a random name now; the caller must learn it
+         local _, msg, info = stream.localFailure(err, "WriteError")
+         info.oldFile = old
+         return nil, msg .. "; the old file is kept as " .. old, info
+      end
       return stream.localFailure(err, "WriteError")
    end
    if old then os.remove(old) end
@@ -874,12 +879,17 @@ local function getInto(b, bucket, key, path, progress)
 end
 
 --- Download an object into a local file.
--- The data goes to `localPath .. ".lcloud-part"` first and replaces
--- the target at the end, so a failure leaves an existing file
--- untouched, also an error raised in `progress`. Outside Windows the
+-- The data goes to a file `<localPath>.<random>.lcloud-part` next to
+-- the target first and replaces the target at the end, so a failure
+-- leaves an existing file untouched, also an error raised in
+-- `progress`; the part file is removed then. Outside Windows the
 -- replacement is one atomic rename. On Windows, an existing file is
--- moved to `localPath .. ".lcloud-old"` for that moment and put back
--- when the replacement fails.
+-- moved to `<localPath>.<random>.lcloud-old` for that moment and put
+-- back when the replacement fails; if even that fails, the message
+-- names that file, and `info.oldFile` holds its name. `<random>` is
+-- 12 hex digits, new for each download, so that downloads to the same
+-- target in several processes do not write into one file, and files
+-- of these names that exist already are left alone.
 --
 -- A download is not repeated once its first byte has arrived: when
 -- the connection breaks in the middle, it fails (with `retryable`
@@ -904,7 +914,9 @@ function Fs:download(uri, localPath, opts)
    if localPath:match("[/\\]$") then
       localPath = localPath .. basename(key)
    end
-   local part = localPath .. ".lcloud-part"
+   -- a name of our own, so that two downloads to one target do not
+   -- write into one file
+   local part = util.siblingName(localPath, ".lcloud-part")
    local tracker = stream.progress(opts.progress)
    local received, msg, info = getInto(b, bucket, key, part,
                                        tracker:part(0))

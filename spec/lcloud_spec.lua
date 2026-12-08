@@ -12,16 +12,36 @@ lcloud.schemes.mem2 = "memory2"
 
 local files = require("spec.support.files")
 local tmpFile, readFile = files.tmpFile, files.readFile
+local util = require("lcloud.core.util")
 
 describe("lcloud", function()
    local fs, b
+   -- the part and old files a test made; see leftovers
+   local made, siblingName
 
    before_each(function()
       fs = lcloud.new({ chunkSize = 4 })
       assert.is_true(fs:auth("memory", { buckets = { "b" },
                                          presign = true }))
       b = fs.backends.memory
+      made, siblingName = {}, util.siblingName
+      util.siblingName = function(...)
+         local name = siblingName(...)
+         made[#made + 1] = name
+         return name
+      end
    end)
+
+   after_each(function() util.siblingName = siblingName end)
+
+   -- the part and old files of the test that are still there
+   local function leftovers()
+      local out = {}
+      for _, name in ipairs(made) do
+         if readFile(name) then out[#out + 1] = name end
+      end
+      return out
+   end
 
    describe("auth", function()
       it("refuses unknown providers and bad cfg", function()
@@ -450,7 +470,8 @@ describe("lcloud", function()
          assert.is_nil(r)
          assert.are.equal("NotFound", info.kind)
          assert.are.equal("old", readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.are.equal(1, #made)
+         assert.are.same({}, leftovers())
          os.remove(dst)
       end)
 
@@ -462,15 +483,19 @@ describe("lcloud", function()
          assert(luv.fs_mkdir(dir, tonumber("755", 8)))
          local r, _, info = fs:download("mem://b/r.txt", dir)
          local isDir = luv.fs_stat(dir)
-         local old = luv.fs_stat(dir .. ".lcloud-old")
+         local old
+         for _, name in ipairs(made) do
+            if luv.fs_stat(name) then
+               old = name
+               luv.fs_rmdir(name)
+            end
+         end
          luv.fs_rmdir(dir)
-         if old then luv.fs_rmdir(dir .. ".lcloud-old") end
          assert.is_nil(r)
          assert.are.equal("local", info.provider)
          assert.are.equal("WriteError", info.code)
          assert.are.equal("directory", isDir and isDir.type)
          assert.is_nil(old)
-         assert.is_nil(readFile(dir .. ".lcloud-part"))
       end)
 
       it("keeps the old file when the rename fails", function()
@@ -480,7 +505,7 @@ describe("lcloud", function()
          -- only the move of the new data onto the target fails
          local rename = os.rename
          os.rename = function(a, c)
-            if a == dst .. ".lcloud-part" then
+            if a:find("%.lcloud%-part$") then
                return nil, "rename denied"
             end
             return rename(a, c)
@@ -495,12 +520,11 @@ describe("lcloud", function()
          assert.are.equal("local", info.provider)
          assert.are.equal("WriteError", info.code)
          assert.are.equal("old", readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-part"))
-         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         assert.are.same({}, leftovers())
          -- without a failure, the new file replaces the old one
          assert.is_true(fs:download("mem://b/r.txt", dst))
          assert.are.equal("new", readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         assert.are.same({}, leftovers())
          os.remove(dst)
       end)
 
@@ -512,8 +536,12 @@ describe("lcloud", function()
          -- luacheck: push ignore 122
          local rename = os.rename
          local moves = {}
+         -- the suffixes, without their random part
+         local function suffix(p)
+            return (p:sub(#dst + 1):gsub("^%.%x+%.", "."))
+         end
          os.rename = function(a, c)
-            moves[#moves + 1] = a:sub(#dst + 1) .. ">" .. c:sub(#dst + 1)
+            moves[#moves + 1] = suffix(a) .. ">" .. suffix(c)
             return rename(a, c)
          end
          local ok, r, msg = pcall(fs.download, fs, "mem://b/r.txt", dst)
@@ -522,7 +550,7 @@ describe("lcloud", function()
          assert.is_true(ok, r)
          assert.is_true(r, msg)
          assert.are.equal("new", readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         assert.are.same({}, leftovers())
          if windows then
             assert.are.same({ ">.lcloud-old", ".lcloud-part>" }, moves)
          else
@@ -547,7 +575,7 @@ describe("lcloud", function()
          assert.are.equal("local", info.provider)
          assert.are.equal("WriteError", info.code)
          assert.are.equal("old", readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.are.same({}, leftovers())
          os.remove(dst)
       end)
 
@@ -572,7 +600,70 @@ describe("lcloud", function()
          assert.are.equal("local", info.provider)
          assert.are.equal("WriteError", info.code)
          assert.is_nil(readFile(dst))
-         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.are.equal(1, #made)
+         assert.are.same({}, leftovers())
+      end)
+
+      it("names the old file when it cannot be put back", function()
+         -- the way of Windows, on any system: the target is moved
+         -- aside, the new data cannot take its place, and the target
+         -- cannot go back
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile("old")
+         -- luacheck: push ignore 122
+         local rename, windows = os.rename, util.windows
+         os.rename = function(a, c)
+            if c == dst then return nil, "rename denied" end
+            return rename(a, c)
+         end
+         util.windows = true
+         local ok, r, msg, info = pcall(fs.download, fs, "mem://b/r.txt",
+                                        dst)
+         os.rename, util.windows = rename, windows
+         -- luacheck: pop
+         assert.is_true(ok, r)
+         assert.is_nil(r)
+         local old = info.oldFile
+         assert.is_string(old)
+         assert.truthy(old:find("%.lcloud%-old$"), old)
+         assert.are.equal("rename denied; the old file is kept as " .. old,
+                          msg)
+         assert.are.equal("WriteError", info.code)
+         assert.are.equal("old", readFile(old))
+         assert.is_nil(readFile(dst))
+         -- only the old file is left
+         assert.are.same({ old }, leftovers())
+         os.remove(old)
+      end)
+
+      it("leaves part and old files of others alone", function()
+         -- names that another download might use: the old fixed ones
+         -- and, for the next download, the random ones
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile("old")
+         local foreign = { dst .. ".lcloud-part", dst .. ".lcloud-old" }
+         for _, name in ipairs(foreign) do
+            local f = assert(io.open(name, "wb"))
+            f:write("foreign")
+            f:close()
+         end
+         assert.is_true(fs:download("mem://b/r.txt", dst))
+         assert.are.equal("new", readFile(dst))
+         for _, name in ipairs(foreign) do
+            assert.are.equal("foreign", readFile(name), name)
+            os.remove(name)
+         end
+         -- each download gets a name of its own next to the target
+         assert.is_true(fs:download("mem://b/r.txt", dst))
+         assert.are_not.equal(made[1], made[#made])
+         for _, name in ipairs(made) do
+            assert.are.equal(dst, name:sub(1, #dst))
+            local suffix = name:sub(#dst + 1):match("^%.%x+(%..*)$")
+            assert.truthy(suffix == ".lcloud-part"
+                             or suffix == ".lcloud-old", name)
+         end
+         assert.are.same({}, leftovers())
+         os.remove(dst)
       end)
 
       it("reports a missing local file", function()
@@ -625,7 +716,6 @@ describe("lcloud", function()
       end)
 
       describe("through a temporary file", function()
-         local util = require("lcloud.core.util")
          local okLuv, luv = pcall(require, "luv")
          local realVar, dir
 
@@ -818,7 +908,8 @@ describe("lcloud", function()
          assert.has_error(function()
                fs:download("mem://b/d.txt", dst, { progress = boom })
          end, "boom")
-         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.are.equal(1, #made)
+         assert.are.same({}, leftovers())
          assert.are.equal("old", readFile(dst))
          os.remove(dst)
       end)

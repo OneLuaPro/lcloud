@@ -30,6 +30,14 @@ assert(fs:download("s3://bucket/2026/report.pdf", "downloads/"))
 `contentType` defaults to a guess from the suffix of the object;
 `metadata` adds `{name = value}` pairs to it.
 
+A download writes to a file `<target>.<random>.lcloud-part` next to the
+target first and replaces the target only when all data has arrived.
+A failed or aborted download removes that file and leaves an existing
+target as it was. `<random>` is new for each download, so two
+processes can download to the same target without writing into one
+file. Only a process that is killed, or a machine that goes down,
+leaves such a file behind; it can be deleted.
+
 ## Read and write
 
 `fs:read` and `fs:write` move Lua strings without a local file. They
