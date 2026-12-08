@@ -9,6 +9,41 @@ describe("core.util", function()
       assert.are.equal("dir/a b+ä", util.uriDecode("dir/a%20b%2B%C3%A4"))
    end)
 
+   it("encodes and trims the same in any locale", function()
+      -- in a single-byte locale %w and %s may take bytes above 127,
+      -- e.g. 0xE4 ("\195\164" in UTF-8) or 0xA0 (no-break space);
+      -- signatures must not change with the locale
+      local s3 = require("lcloud.backend.s3")
+      local old = os.setlocale()
+      for _, l in ipairs({ "de_DE.ISO-8859-1", "German_Germany.1252",
+                           "" }) do
+         if os.setlocale(l) then break end
+      end
+      local ok, err = pcall(function()
+            for c = 128, 255 do
+               local ch = string.char(c)
+               assert.are.equal(string.format("%%%02X", c),
+                                util.uriEncode(ch))
+               assert.are.equal(ch .. " x " .. ch,
+                                s3.trimHeader(" " .. ch .. " x " .. ch))
+            end
+            assert.are.equal("a b", s3.trimHeader(" \ta \t b\t "))
+      end)
+      os.setlocale(old)
+      assert(ok, err)
+   end)
+
+   it("names temporary files with randomness of its own", function()
+      -- scripts with the same seed must not get the same names
+      math.randomseed(1)
+      local a = util.tmpName()
+      math.randomseed(1)
+      local b = util.tmpName()
+      math.randomseed(os.time())
+      assert.are_not.equal(a, b)
+      assert.is_truthy(a:find("lcloud%-%d+%-%x+%.tmp$"), a)
+   end)
+
    it("builds sorted query strings", function()
       assert.are.equal("lifecycle=", util.queryString({ lifecycle = "" }))
       assert.are.equal("max-keys=2&prefix=J",

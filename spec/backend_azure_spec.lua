@@ -567,6 +567,43 @@ describe("azure backend, offline", function()
          assert.are.equal(2, n)
       end)
 
+      it("aborts the blocks when progress of fs raises an error",
+         function()
+            fake.route = function(rec)
+               if rec.method == "HEAD" then
+                  return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+               end
+               return 201, {}
+            end
+            -- parts of 4 bytes, so that 10 bytes go up in three parts
+            b.limits.minPart, b.limits.maxSinglePut = 4, 8
+            local fs = require("lcloud").new({ chunkSize = 4 })
+            fs.backends.azure = b
+            -- a clock that runs fast, so that every call of progress
+            -- comes through; the error comes from the second block
+            local t = 0
+            stub(util, "now", function() t = t + 1; return t end)
+            local ok, err = pcall(fs.write, fs, "az://cont/m.bin",
+                                  "0123456789", {
+                                     progress = function(done)
+                                        if done > 4 then
+                                           error("boom", 0)
+                                        end
+                                  end })
+            util.now:revert()
+            assert.is_false(ok)
+            assert.are.equal("boom", err)
+            -- two blocks went up; the abort commits an empty list and
+            -- deletes the blob
+            local seen = {}
+            for _, r in ipairs(fake.requests) do
+               local _, _, _, q = splitUrl(r.url)
+               seen[#seen + 1] = r.method .. " " .. (q.comp or "")
+            end
+            assert.are.same({ "PUT block", "PUT block", "HEAD ",
+                              "PUT blocklist", "DELETE " }, seen)
+      end)
+
       it("uploads blocks and commits them in the order of the parts",
          function()
             fake.route = function(rec)
@@ -864,6 +901,9 @@ describe("azure backend, offline", function()
                { accountName = ACCOUNT, sasToken = SAS },
                { connectionString = "BlobEndpoint=https://acc.blob."
                     .. "core.windows.net/;SharedAccessSignature=" .. SAS },
+               -- a key next to the token: requests use the token, so a
+               -- URL signed with the key would still carry it
+               { connectionString = CS .. ";SharedAccessSignature=" .. SAS },
          }) do
             fake.requests = {}
             local b = new(cfg)

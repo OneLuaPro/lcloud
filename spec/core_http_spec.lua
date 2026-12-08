@@ -81,6 +81,62 @@ describe("core.http CA bundle", function()
    end)
 end)
 
+describe("core.http without a server", function()
+   it("refuses CR, LF and NUL in headers", function()
+      local c = http.new({ provider = "test" })
+      for _, h in ipairs({ { ["X-A"] = "a\r\nX-B: b" }, { ["X-A"] = "a\n" },
+                           { ["X-A"] = "a\0b" }, { ["X-A\r\nX-B"] = "b" },
+                           { ["X A"] = "b" }, { ["X-A:"] = "b" },
+                           { [""] = "b" } }) do
+         local ok, err = pcall(c.request, c, { url = "http://127.0.0.1:9/",
+                                              headers = h })
+         assert.is_false(ok)
+         assert.is_truthy(tostring(err):find("header", 1, true), err)
+      end
+   end)
+
+   describe("delay", function()
+      local c
+
+      before_each(function()
+         c = http.new({ provider = "test", maxDelay = 4 })
+      end)
+
+      it("doubles from 0.5 s, half of it random, up to maxDelay",
+         function()
+            for n, full in ipairs({ 0.5, 1, 2, 4, 4, 4 }) do
+               for _ = 1, 20 do
+                  local d = c:delay(n)
+                  assert.is_true(d >= full / 2 and d <= full,
+                                 n .. ": " .. d)
+               end
+            end
+      end)
+
+      it("honors Retry-After in seconds, up to maxDelay", function()
+         assert.are.equal(3, c:delay(1, { ["retry-after"] = "3" }))
+         assert.are.equal(4, c:delay(1, { ["retry-after"] = "120" }))
+         assert.are.equal(0, c:delay(5, { ["retry-after"] = "0" }))
+      end)
+
+      it("honors Retry-After as an HTTP date", function()
+         local util = require("lcloud.core.util")
+         local d = c:delay(1, { ["retry-after"] =
+                                   util.httpDate(os.time() + 2) })
+         -- a second may pass between the two clocks
+         assert.is_true(d >= 1 and d <= 2, d)
+         -- a date in the past means now, a far one maxDelay
+         assert.are.equal(0, c:delay(1, { ["retry-after"] =
+                                             util.httpDate(os.time() - 60) }))
+         assert.are.equal(4, c:delay(1, { ["retry-after"] =
+                                             util.httpDate(os.time() + 600) }))
+         -- anything else counts as no header
+         local g = c:delay(1, { ["retry-after"] = "soon" })
+         assert.is_true(g >= 0.25 and g <= 0.5, g)
+      end)
+   end)
+end)
+
 local function startServer()
    local exe = luv.exepath()
    local cmd = string.format('"%s" "spec/support/server.lua"', exe)
@@ -342,6 +398,27 @@ describe("core.http", function()
       assert.is_false(info.retryable)
       assert.are.equal(0, #sleeps)
       assert.is_truthy(msg:find(ca, 1, true))
+   end)
+
+   it("asks curl for no signals", function()
+      -- a wrapper around the real handle records setopt_nosignal
+      local seen
+      local handle = client.handle
+      client.handle = function(self)
+         local e = handle(self)
+         return setmetatable({}, { __index = function(_, k)
+                                     return function(_, ...)
+                                        if k == "setopt_nosignal" then
+                                           seen = ...
+                                        end
+                                        return e[k](e, ...)
+                                     end
+         end })
+      end
+      local status = client:request({ url = base .. "/bytes/3" })
+      client.handle = nil
+      assert.are.equal(200, status)
+      assert.is_true(seen)
    end)
 
    it("has a shared default client", function()

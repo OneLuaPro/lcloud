@@ -9,7 +9,8 @@
 --
 -- URIs have the form `scheme://bucket/key`; the schemes are `s3`,
 -- `az` (Azure; the bucket is the container) and `gs`. A URI that ends
--- in `/`, or names only the bucket, names a "directory".
+-- in `/`, or names only the bucket, names a "directory". Where a
+-- function takes a URI, a `lcloud.path.CloudPath` works too.
 --
 -- Misuse of the API raises `error()`. A failure of the service, the
 -- network or a local file returns `nil, errmsg, info`; see
@@ -19,8 +20,9 @@
 -- **Options.** Many functions take an optional last argument `opts`:
 -- a table with named fields, listed below as `opts.name`. Every field
 -- has a default, so a field or the whole table can be left out; a
--- value that is not a table, or a field the function does not know,
--- raises an error.
+-- value that is not a table, a field the function does not know, or a
+-- field of the wrong type raises an error. So does a CR, LF or NUL in
+-- `contentType` or `metadata`, since they go into HTTP headers.
 --
 --     fs:upload("data.csv", "s3://bucket/in/")             -- defaults
 --     fs:upload("data.csv", "s3://bucket/in/", {
@@ -90,8 +92,14 @@ local function guessContentType(name)
    return ext and contentTypes[ext:lower()] or "application/octet-stream"
 end
 
+-- the last component of a local path, where "/" and "\\" separate
 local function basename(p)
    return p:match("([^/\\]+)[/\\]*$") or p
+end
+
+-- the last component of a key, where only "/" separates
+local function keyBasename(key)
+   return key:match("([^/]+)/*$") or key
 end
 
 local function isDirKey(key)
@@ -104,37 +112,69 @@ local function dirPrefix(key)
    return key .. "/"
 end
 
--- the fields each function accepts in opts
+-- the fields each function accepts in opts, with their types; the
+-- ranges of numbers are checked where they are used
 local optFields = {
-   ["lcloud.new"] = { "proxy", "caInfo", "timeout", "retries",
-                      "chunkSize", "maxReadBytes" },
-   ls = { "recursive" },
-   read = { "offset", "length", "maxBytes", "progress" },
-   write = { "contentType", "metadata", "progress", "chunkSize" },
-   upload = { "contentType", "metadata", "progress", "chunkSize" },
-   download = { "progress" },
-   copy = { "progress" },
-   rm = { "recursive" },
-   presign = { "expires", "method" },
+   ["lcloud.new"] = { proxy = "string", caInfo = "string",
+                      timeout = "number", retries = "number",
+                      chunkSize = "number", maxReadBytes = "number" },
+   ls = { recursive = "boolean" },
+   read = { offset = "number", length = "number", maxBytes = "number",
+            progress = "function" },
+   write = { contentType = "string", metadata = "table",
+             progress = "function", chunkSize = "number" },
+   download = { progress = "function" },
+   copy = { progress = "function" },
+   rm = { recursive = "boolean" },
+   presign = { expires = "number", method = "string" },
 }
-for name, list in pairs(optFields) do
-   local set = {}
-   for _, f in ipairs(list) do set[f] = true end
-   optFields[name] = set
+optFields.upload = optFields.write
+
+-- a CR, LF or NUL would end a header line early
+local function checkHeaderText(who, what, s)
+   if s:find("[\r\n\0]") then
+      error(who .. ": " .. what .. " has a CR, LF or NUL", 4)
+   end
 end
 
 -- opts of the function `name`, or {}; raises an error at the caller of
--- that function for a value that is not a table or an unknown field
+-- that function for a value that is not a table, an unknown field or a
+-- field of the wrong type
 local function checkOpts(opts, name)
    if opts == nil then return {} end
    if type(opts) ~= "table" then
       error(name .. ": options must be a table", 3)
    end
    local known = optFields[name]
-   for k in pairs(opts) do
-      if not known[k] then
+   for k, v in pairs(opts) do
+      local t = known[k]
+      if not t then
          error(name .. ": unknown option '" .. tostring(k) .. "'", 3)
       end
+      if type(v) ~= t then
+         error(string.format("%s: option '%s' must be a %s, not a %s",
+                             name, k, t, type(v)), 3)
+      end
+   end
+   -- content type and metadata go into headers
+   if opts.contentType then
+      checkHeaderText(name, "contentType", opts.contentType)
+   end
+   for k, v in pairs(opts.metadata or {}) do
+      if type(k) ~= "string" or k == "" then
+         error(name .. ": metadata names must be non-empty strings", 3)
+      end
+      -- the rule of core.http for header names, checked here so that
+      -- the error points at the caller
+      if k:find("[\0-\32\127:]") then
+         error(name .. ": metadata name " .. string.format("%q", k)
+                  .. " has a control character, a space or ':'", 3)
+      end
+      if type(v) ~= "string" and type(v) ~= "number" then
+         error(name .. ": metadata '" .. k .. "' must be a string or a"
+                  .. " number", 3)
+      end
+      checkHeaderText(name, "metadata '" .. k .. "'", k .. "=" .. v)
    end
    return opts
 end
@@ -175,12 +215,6 @@ Fs.__index = Fs
 function lcloud.new(opts)
    local who = "lcloud.new"
    opts = checkOpts(opts, who)
-   if opts.proxy ~= nil and type(opts.proxy) ~= "string" then
-      error(who .. ": proxy must be a string", 2)
-   end
-   if opts.caInfo ~= nil and type(opts.caInfo) ~= "string" then
-      error(who .. ": caInfo must be a string", 2)
-   end
    local d = lcloud.defaults
    local fs = setmetatable({}, Fs)
    fs.opts = {
@@ -266,6 +300,12 @@ function Fs:auth(provider, cfg)
    return true
 end
 
+-- the URI of a string or a CloudPath; anything else stays as it is
+local function asUri(u)
+   if getmetatable(u) == pathmod.CloudPath then return u:uri() end
+   return u
+end
+
 -- backend, bucket, key and provider of a URI
 function Fs:resolve(uri, level)
    level = (level or 2) + 1
@@ -291,7 +331,7 @@ local function entry(scheme, bucket, key, item, mode)
    return {
       uri = scheme .. "://" .. bucket .. "/" .. key,
       key = key,
-      name = basename(key),
+      name = keyBasename(key),
       size = item and item.size or 0,
       modification = item and item.modification,
       etag = item and item.etag,
@@ -322,6 +362,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:exists(uri)
+   uri = asUri(uri)
    local b, bucket, key = self:resolve(uri)
    if not isDirKey(key) then
       local st, msg, info = b:head(bucket, key)
@@ -364,6 +405,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:stat(uri)
+   uri = asUri(uri)
    local b, bucket, key, provider = self:resolve(uri)
    local msg, info
    if not isDirKey(key) then
@@ -420,6 +462,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:ls(uri, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "ls")
    local b, bucket, key = self:resolve(uri)
    local scheme = pathmod.parse(uri)
@@ -532,6 +575,7 @@ lcloud.globMatch = globMatch
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:glob(pattern)
+   pattern = asUri(pattern)
    local b, bucket, key = self:resolve(pattern)
    local scheme = pathmod.parse(pattern)
    local literal = key:match("^([^*?%[]*)")
@@ -574,6 +618,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:read(uri, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "read")
    local b, bucket, key = self:resolve(uri)
    if isDirKey(key) then error("read: URI names no object", 2) end
@@ -601,23 +646,37 @@ function Fs:read(uri, opts)
    return data
 end
 
--- upload `size` bytes from makeSource(offset, size), single or in parts
-function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider)
+-- upload `size` bytes from makeSource(offset, size), single or in
+-- parts; `state` holds the open source and the open multipart upload,
+-- for putFrom to clean up after an error raised on the way
+local function putParts(state, b, bucket, key, size, makeSource, opts,
+                        provider, chunkSize)
    local limits = b.limits
-   local partSize = math.max(opts.chunkSize or self.chunkSize,
-                             limits.minPart)
+   -- the provider's smallest part size raises it, the largest one
+   -- caps it
+   local partSize = math.min(math.max(chunkSize, limits.minPart),
+                             limits.maxPart)
    local tracker = stream.progress(opts.progress, size)
    local putOpts = {
       contentType = opts.contentType or guessContentType(key),
       metadata = opts.metadata,
    }
+   local function open(offset, len)
+      local src, smsg, sinfo = makeSource(offset, len)
+      state.src = src
+      return src, smsg, sinfo
+   end
+   local function close(src)
+      state.src = nil
+      if src.close then src.close() end
+   end
 
    if size <= partSize and size <= limits.maxSinglePut then
-      local src, smsg, sinfo = makeSource(0, size)
+      local src, smsg, sinfo = open(0, size)
       if not src then return nil, smsg, sinfo end
       putOpts.progress = tracker:part(0)
       local r, msg, info = b:put(bucket, key, src, putOpts)
-      if src.close then src.close() end
+      close(src)
       if not r then return nil, msg, info end
       tracker:at(size)
       return true
@@ -637,17 +696,28 @@ function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider)
 
    local h, msg, info = b:mpCreate(bucket, key, putOpts)
    if not h then return nil, msg, info end
+   state.h = h
+   -- the failure, with a note when the abort failed too (parts may be
+   -- left behind at the provider then)
    local function fail(fmsg, finfo)
-      b:mpAbort(h)
+      state.h = nil
+      local aok, amsg = b:mpAbort(h)
+      if not aok then
+         local t = {}
+         for k, v in pairs(finfo or {}) do t[k] = v end
+         t.abortFailed = true
+         fmsg, finfo = tostring(fmsg) .. "; abort failed: "
+            .. tostring(amsg), t
+      end
       return nil, fmsg, finfo
    end
    for n = 1, parts do
       local offset = (n - 1) * partSize
       local len = math.min(partSize, size - offset)
-      local src, smsg, sinfo = makeSource(offset, len)
+      local src, smsg, sinfo = open(offset, len)
       if not src then return fail(smsg, sinfo) end
       local ok, pmsg, pinfo = b:mpPart(h, n, src, tracker:part(offset))
-      if src.close then src.close() end
+      close(src)
       if not ok then return fail(pmsg, pinfo) end
       if tracker.aborted or not tracker:at(offset + len) then
          local _, amsg, ainfo = errors.aborted(provider)
@@ -656,7 +726,23 @@ function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider)
    end
    local r, cmsg, cinfo = b:mpComplete(h)
    if not r then return fail(cmsg, cinfo) end
+   state.h = nil
    return true
+end
+
+-- putParts; an error raised on the way (e.g. in the progress function
+-- of the caller) closes the source and aborts the multipart upload,
+-- then goes on unchanged
+function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider,
+                    chunkSize)
+   local state = {}
+   local ok, r, msg, info = pcall(putParts, state, b, bucket, key, size,
+                                  makeSource, opts, provider,
+                                  chunkSize or self.chunkSize)
+   if ok then return r, msg, info end
+   if state.src and state.src.close then pcall(state.src.close) end
+   if state.h then pcall(b.mpAbort, b, state.h) end
+   error(r, 0)
 end
 
 --- Write a string to an object.
@@ -668,16 +754,18 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:write(uri, data, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "write")
    if type(data) ~= "string" then
       error("write: data must be a string", 2)
    end
    local b, bucket, key, provider = self:resolve(uri)
    if isDirKey(key) then error("write: URI names no object", 2) end
+   local chunkSize = checkCount("write", "chunkSize", opts.chunkSize, 1)
    return self:putFrom(b, bucket, key, #data, function(offset, size)
                           return stream.stringSource(
                              data:sub(offset + 1, offset + size))
-                       end, opts, provider)
+                       end, opts, provider, chunkSize)
 end
 
 --- Upload a local file.
@@ -689,27 +777,31 @@ end
 -- @tab[opt] opts
 -- @string[opt] opts.contentType default from the suffix of the object
 -- name (e.g. `text/csv` for `.csv`), else `application/octet-stream`
--- @tab[opt] opts.metadata `{name = value}`; names are sent in lower
--- case
+-- @tab[opt] opts.metadata `{name = value}` with string names and
+-- string or number values; names are sent in lower case
 -- @func[opt] opts.progress `function(done, total)` over the whole
--- file; `false` aborts with kind `Aborted`
--- @int[opt] opts.chunkSize part size in bytes; the provider's
--- smallest part size and most parts raise it where needed
+-- file; `false` aborts with kind `Aborted`; an error raised there
+-- removes the multipart upload, then goes on to the caller
+-- @int[opt] opts.chunkSize part size in bytes, at least 1; the
+-- provider's smallest part size and most parts raise it where needed,
+-- its largest part size caps it
 -- @treturn ?bool `true`
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:upload(localPath, uri, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "upload")
    if type(localPath) ~= "string" then
       error("upload: local path must be a string", 2)
    end
+   local chunkSize = checkCount("upload", "chunkSize", opts.chunkSize, 1)
    local b, bucket, key, provider = self:resolve(uri)
    if isDirKey(key) then key = key .. basename(localPath) end
    local size, err = stream.fileSize(localPath)
    if not size then return stream.localFailure(err, "ReadError") end
    return self:putFrom(b, bucket, key, size, function(offset, len)
                           return stream.fileSource(localPath, offset, len)
-                       end, opts, provider)
+                       end, opts, provider, chunkSize)
 end
 
 -- move `part` to `target`; an existing target is moved aside first
@@ -747,7 +839,9 @@ local function replaceFile(part, target)
 end
 
 -- GET an object into the file `path`, which is made or emptied; the
--- number of bytes, or nil, msg, info
+-- number of bytes, or nil, msg, info; an error raised on the way (e.g.
+-- in the progress function of the caller) closes and removes the file,
+-- then goes on unchanged
 local function getInto(b, bucket, key, path, progress)
    local fileSink, close, sinfo = stream.fileSink(path)
    if not fileSink then return nil, close, sinfo end
@@ -756,9 +850,13 @@ local function getInto(b, bucket, key, path, progress)
       received = received + #chunk
       return fileSink(chunk)
    end
-   local ok, msg, info = b:get(bucket, key, { sink = sink,
-                                              progress = progress })
+   local gok, ok, msg, info = pcall(b.get, b, bucket, key,
+                                    { sink = sink, progress = progress })
    local cok, cerr = close()
+   if not gok then
+      os.remove(path)
+      error(ok, 0)
+   end
    if ok and not cok then
       ok, msg, info = stream.localFailure(cerr, "WriteError")
    end
@@ -770,10 +868,11 @@ end
 -- The data goes to `localPath .. ".lcloud-part"` first and replaces
 -- the target at the end; an existing file is moved to
 -- `localPath .. ".lcloud-old"` for that moment and put back when the
--- replacement fails, so a failure leaves an existing file untouched.
+-- replacement fails, so a failure leaves an existing file untouched,
+-- also an error raised in `progress`.
 -- @string uri the object; must not end in `/`
 -- @string localPath the file; ending in `/` or `\`, the object name is
--- appended
+-- appended (its part after the last `/` or `\`)
 -- @tab[opt] opts
 -- @func[opt] opts.progress `function(done, total)`; `false` aborts;
 -- a download without a size from the service calls it only at the end
@@ -781,6 +880,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:download(uri, localPath, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "download")
    if type(localPath) ~= "string" then
       error("download: local path must be a string", 2)
@@ -825,11 +925,12 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:copy(src, dst, opts)
+   src, dst = asUri(src), asUri(dst)
    opts = checkOpts(opts, "copy")
    local sb, sbucket, skey = self:resolve(src)
    local db, dbucket, dkey = self:resolve(dst)
    if isDirKey(skey) then error("copy: source names no object", 2) end
-   if isDirKey(dkey) then dkey = dkey .. basename(skey) end
+   if isDirKey(dkey) then dkey = dkey .. keyBasename(skey) end
    if sb == db then
       return sb:copy(sbucket, skey, dbucket, dkey)
    end
@@ -876,6 +977,7 @@ end
 -- @treturn ?string message
 -- @treturn ?tab info
 function Fs:rm(uri, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "rm")
    local b, bucket, key = self:resolve(uri)
    if isDirKey(key) and not opts.recursive then
@@ -929,6 +1031,7 @@ end
 -- @treturn ?tab info; kind `NotSupported` where the credentials cannot
 -- sign URLs
 function Fs:presign(uri, opts)
+   uri = asUri(uri)
    opts = checkOpts(opts, "presign")
    local b, bucket, key = self:resolve(uri)
    if isDirKey(key) then error("presign: URI names no object", 2) end
@@ -962,7 +1065,7 @@ end
 -- @string uri
 -- @treturn lcloud.path.CloudPath
 function Fs:path(uri)
-   return pathmod.new(self, uri)
+   return pathmod.new(self, asUri(uri))
 end
 
 return lcloud

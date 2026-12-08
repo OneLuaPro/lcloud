@@ -80,8 +80,22 @@ end
 function M.fileSize(path)
    local f, err = io.open(path, "rb")
    if not f then return nil, err end
-   local size = f:seek("end")
+   local size, serr = f:seek("end")
+   if not size then
+      -- e.g. a FIFO or a device
+      serr = path .. ": " .. tostring(serr or "cannot get the size")
+   else
+      -- on Linux and macOS, io.open also opens a directory, and seek
+      -- gives a huge number; reading from it fails, while a regular
+      -- file just gives data or none
+      f:seek("set", 0)
+      local _, rerr = f:read(0)
+      if rerr then
+         size, serr = nil, path .. ": " .. tostring(rerr)
+      end
+   end
    f:close()
+   if not size then return nil, serr end
    return size
 end
 

@@ -152,6 +152,18 @@ local function checkRequest(req)
    if req.body ~= nil and type(req.body) ~= "string" then
       error("request body must be a string", 3)
    end
+   -- a CR or LF in a header would start a header of its own (values
+   -- like contentType or metadata may come from foreign data)
+   for k, v in pairs(req.headers or {}) do
+      if type(k) ~= "string" or k:find("[\0-\31\127: ]") or k == "" then
+         error("request header name " .. string.format("%q", tostring(k))
+                  .. " is not a valid name", 3)
+      end
+      if v ~= nil and v ~= false and tostring(v):find("[\r\n\0]") then
+         error("request header " .. k .. " has a CR, LF or NUL in its"
+                  .. " value", 3)
+      end
+   end
    if req.budget ~= nil and (type(req.budget) ~= "table"
                              or math.type(req.budget.left) ~= "integer") then
       error("request budget must be {left = <integer>}", 3)
@@ -197,6 +209,9 @@ function Client:once(req)
    e:setopt_path_as_is(true)
    e:setopt_httpheader(hlist)
    e:setopt_followlocation(false)
+   -- no signals for timeouts (a libcurl without a threaded resolver
+   -- would use SIGALRM, which disturbs luv or Lanes)
+   e:setopt_nosignal(true)
    e:setopt_connecttimeout(self.timeout)
    e:setopt_low_speed_limit(1)
    e:setopt_low_speed_time(self.timeout)

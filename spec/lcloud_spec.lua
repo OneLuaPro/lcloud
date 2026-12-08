@@ -766,4 +766,190 @@ describe("lcloud", function()
          os.remove(src)
       end)
    end)
+
+   describe("an error raised in a progress function", function()
+      local function boom(done)
+         if done > 0 then error("boom", 0) end
+      end
+
+      it("aborts a multipart upload and closes the file", function()
+         local src = tmpFile(string.rep("u", 10))
+         assert.has_error(function()
+               fs:upload(src, "mem://b/m.bin", { progress = boom })
+         end, "boom")
+         assert.are.equal(0, memory.openUploads(b))
+         assert.are.equal("mpAbort", b.calls[#b.calls])
+         assert.is_false(fs:exists("mem://b/m.bin"))
+         -- the file is closed, so it can go (Windows refuses otherwise)
+         assert.is_true(os.remove(src))
+      end)
+
+      it("leaves no part file after a download", function()
+         assert(fs:write("mem://b/d.txt", "new data"))
+         local dst = tmpFile("old")
+         assert.has_error(function()
+               fs:download("mem://b/d.txt", dst, { progress = boom })
+         end, "boom")
+         assert.is_nil(readFile(dst .. ".lcloud-part"))
+         assert.are.equal("old", readFile(dst))
+         os.remove(dst)
+      end)
+
+      it("reaches the caller of read", function()
+         assert(fs:write("mem://b/r.txt", "data"))
+         assert.has_error(function()
+               fs:read("mem://b/r.txt", { progress = boom })
+         end, "boom")
+         assert.are.equal("data", fs:read("mem://b/r.txt"))
+      end)
+   end)
+
+   describe("options", function()
+      it("must have the right types", function()
+         assert(fs:write("mem://b/o.txt", "x"))
+         local tmp = tmpFile("x")
+         local calls = {
+            function() fs:read("mem://b/o.txt", { progress = true }) end,
+            function() fs:read("mem://b/o.txt", { offset = "1" }) end,
+            function() fs:write("mem://b/o.txt", "x", { metadata = "m" })
+            end,
+            function() fs:write("mem://b/o.txt", "x", { contentType = 5 })
+            end,
+            function() fs:write("mem://b/o.txt", "x", { chunkSize = 4.5 })
+            end,
+            function() fs:upload(tmp, "mem://b/u", { chunkSize = 0 }) end,
+            function() fs:upload(tmp, "mem://b/u", { metadata = { 1 } })
+            end,
+            function()
+               fs:upload(tmp, "mem://b/u", { metadata = { a = {} } })
+            end,
+            function() fs:ls("mem://b/", { recursive = 1 }) end,
+            function() fs:rm("mem://b/o.txt", { recursive = "yes" }) end,
+            function() fs:presign("mem://b/o.txt", { method = 5 }) end,
+            function() fs:copy("mem://b/o.txt", "mem://b/p",
+                               { progress = {} }) end,
+            function() fs:download("mem://b/o.txt", tmp,
+                                   { progress = "print" }) end,
+         }
+         for i, fn in ipairs(calls) do
+            local ok, err = pcall(fn)
+            assert.is_false(ok, "call " .. i)
+            assert.truthy(tostring(err):find("must be", 1, true), err)
+            assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+         end
+         -- numbers are fine as metadata values
+         assert.is_true(fs:write("mem://b/n.txt", "x",
+                                 { metadata = { n = 5 } }))
+         os.remove(tmp)
+      end)
+
+      it("must not break header lines", function()
+         for _, o in ipairs({ { contentType = "text/plain\r\nX-A: b" },
+                              { metadata = { a = "1\nX-A: b" } },
+                              { metadata = { ["a\r\nX-A"] = "b" } },
+                              { metadata = { a = "1\0" } },
+                              { metadata = { ["a b"] = "1" } },
+                              { metadata = { ["a:"] = "1" } },
+                              { metadata = { ["a\tb"] = "1" } } }) do
+            local ok, err = pcall(fs.write, fs, "mem://b/h.txt", "x", o)
+            assert.is_false(ok)
+            assert.truthy(tostring(err):find("CR, LF or NUL", 1, true)
+                             or tostring(err):find("metadata name", 1, true),
+                          err)
+            local fn = function() fs:write("mem://b/h.txt", "x", o) end
+            err = select(2, pcall(fn))
+            assert.truthy(tostring(err):find("lcloud_spec", 1, true), err)
+         end
+         assert.is_false(fs:exists("mem://b/h.txt"))
+      end)
+   end)
+
+   describe("multipart uploads", function()
+      it("cap a chunkSize above the largest part", function()
+         -- parts of at most 1 KiB, objects in one piece up to 2 KiB
+         local small = lcloud.new({ chunkSize = 1024 ^ 2 })
+         assert(small:auth("memory", { buckets = { "b" }, limits = {
+                                          maxPart = 1024,
+                                          maxSinglePut = 2048 } }))
+         local data = string.rep("p", 2500)
+         assert.is_true(small:write("mem://b/big.bin", data))
+         assert.are.equal(data, small:read("mem://b/big.bin"))
+         local parts = 0
+         for _, c in ipairs(small.backends.memory.calls) do
+            if c == "mpPart" then parts = parts + 1 end
+         end
+         assert.are.equal(3, parts)
+      end)
+
+      it("tell when the abort fails too", function()
+         b.mpAbort = function()
+            return nil, "upload still open", { provider = "memory",
+                                               kind = "Server" }
+         end
+         local r, msg, info = fs:write("mem://b/a.bin", "0123456789", {
+                                          progress = function(done)
+                                             return done < 4
+                                          end })
+         assert.is_nil(r)
+         assert.are.equal("aborted; abort failed: upload still open", msg)
+         assert.are.equal("Aborted", info.kind)
+         assert.is_true(info.abortFailed)
+         -- without a failure of the abort, there is no note
+         b.mpAbort = nil
+         r, msg, info = fs:write("mem://b/a.bin", "0123456789", {
+                                    progress = function(done)
+                                       return done < 4
+                                    end })
+         assert.is_nil(r)
+         assert.are.equal("aborted", msg)
+         assert.is_nil(info.abortFailed)
+      end)
+   end)
+
+   describe("local files", function()
+      it("refuses to upload a directory", function()
+         -- Linux and macOS open a directory, Windows does not; both end
+         -- in a local failure that names it
+         local dir = tmpFile():match("^(.*)[/\\]")
+         local r, msg, info = fs:upload(dir, "mem://b/dir.bin")
+         assert.is_nil(r)
+         assert.truthy(msg:find(dir, 1, true), msg)
+         assert.are.equal("local", info.provider)
+         assert.are.equal("ReadError", info.code)
+         assert.are.equal(0, memory.openUploads(b))
+      end)
+   end)
+
+   describe("keys", function()
+      it("keep a backslash as a character", function()
+         assert(fs:write("mem://b/x\\y", "bs"))
+         assert.is_true(fs:copy("mem://b/x\\y", "mem://b/d/"))
+         assert.are.equal("bs", fs:read("mem://b/d/x\\y"))
+         local names = {}
+         for _, e in ipairs(fs:ls("mem://b/d/")) do
+            names[#names + 1] = e.name
+         end
+         assert.are.same({ "x\\y" }, names)
+      end)
+
+      it("may be given as CloudPath", function()
+         local p = fs:path("mem://b/cp/a.txt")
+         local d = fs:path("mem://b/cp/")
+         assert.is_true(fs:write(p, "cp"))
+         assert.is_true(fs:exists(p))
+         assert.are.equal("cp", fs:read(p))
+         assert.are.equal(2, fs:stat(p).size)
+         assert.are.equal("mem://b/cp/a.txt", fs:ls(d)[1].uri)
+         assert.are.equal("mem://b/cp/a.txt", fs:glob(d / "*.txt")())
+         assert.is_true(fs:copy(p, d / "b.txt"))
+         local tmp = tmpFile()
+         assert.is_true(fs:download(d / "b.txt", tmp))
+         assert.is_true(fs:upload(tmp, d))
+         assert.is_string(fs:presign(p))
+         assert.are.equal(p, fs:path(p))
+         assert.is_true(fs:rm(d, { recursive = true }))
+         assert.is_false(fs:exists(p))
+         os.remove(tmp)
+      end)
+   end)
 end)

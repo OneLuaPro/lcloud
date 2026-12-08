@@ -911,6 +911,14 @@ function Backend:presign(container, key, o)
       return self:fail("presign needs an account key", {
                           kind = "NotSupported" })
    end
+   -- with a SAS token next to the key (a connection string may hold
+   -- both), requests carry that token, and a URL for others would hand
+   -- it out; refused as with a SAS token alone
+   if self.sas then
+      return self:fail("presign is not supported when the credentials"
+                          .. " include a SAS token", {
+                          kind = "NotSupported" })
+   end
    local sas = M.blobSas(self.account, self.key, container, key,
                          method == "GET" and "r" or "cw",
                          util.isoDate(os.time() + math.floor(expires)))

@@ -125,9 +125,14 @@ M.maxBulkDelete = 1000
 -- -------------------------------------------------------------------
 -- Signature Version 4
 
+-- SigV4 trims spaces and tabs; spelled out, since %s follows the
+-- locale of the C library and may take e.g. 0xA0 (part of UTF-8 "à")
 local function trim(s)
-   return (s:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " "))
+   return (s:gsub("^[ \t]+", ""):gsub("[ \t]+$", "")
+              :gsub("[ \t]+", " "))
 end
+-- for the tests
+M.trimHeader = trim
 
 local function scopeOf(day, region)
    return day .. "/" .. region .. "/s3/aws4_request"
@@ -366,6 +371,14 @@ end
 local function checkBucket(self, bucket)
    if type(bucket) ~= "string" or bucket == "" then
       error(self.provider .. ": bucket must be a non-empty string", 3)
+   end
+   -- in the vhost style the name comes first in the host name, where
+   -- e.g. "evil.example#" would send the signed request elsewhere; the
+   -- set covers S3 and GCS (which also allows "_")
+   if bucket:find("[^A-Za-z0-9._-]") then
+      error(self.provider .. ": bucket name '" .. bucket
+               .. "' has a character other than A-Z, a-z, 0-9, '.', '_'"
+               .. " or '-'", 3)
    end
 end
 

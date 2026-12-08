@@ -851,12 +851,67 @@ describe("s3 specifics", function()
       end)
    end)
 
+   describe("an error raised in a progress function of fs", function()
+      local lcloud = require("lcloud")
+      local fs
+
+      before_each(function()
+         -- parts of 4 bytes, so that 10 bytes go up in three parts
+         b.limits.minPart, b.limits.maxSinglePut = 4, 8
+         fs = lcloud.new({ chunkSize = 4 })
+         fs.backends.s3 = b
+         -- a clock that runs fast, so that every call of progress comes
+         -- through and the error comes from inside the backend
+         local t = 0
+         stub(util, "now", function() t = t + 1; return t end)
+      end)
+
+      after_each(function() util.now:revert() end)
+
+      local function boom(done)
+         if done > 4 then error("boom", 0) end
+      end
+
+      it("aborts the multipart upload", function()
+         assert.has_error(function()
+               fs:write("s3://" .. BUCKET .. "/m.bin", "0123456789",
+                        { progress = boom })
+         end, "boom")
+         assert.is_nil(next(fake.buckets[BUCKET].uploads))
+         assert.truthy(fake:last("DELETE").url:find("uploadId=", 1, true))
+         assert.is_false(fs:exists("s3://" .. BUCKET .. "/m.bin"))
+      end)
+
+      it("reaches the caller of read", function()
+         assert(b:put(BUCKET, "r.bin", "0123456789", {}))
+         assert.has_error(function()
+               fs:read("s3://" .. BUCKET .. "/r.bin", { progress = boom })
+         end, "boom")
+      end)
+   end)
+
    describe("misuse", function()
       it("raises errors for wrong arguments", function()
          assert.has_error(function() b:head(nil, "k") end)
          assert.has_error(function() b:head(BUCKET, nil) end)
          assert.has_error(function() b:put(BUCKET, "k", 42, {}) end)
          assert.has_error(function() b:get(BUCKET, {}, {}) end)
+      end)
+
+      it("refuses a bucket name that would change the host", function()
+         -- vhost style: "evil.example#.s3..." would go to evil.example
+         local n = #fake.requests
+         for _, bucket in ipairs({ "evil.example#", "a?b", "u@h", "h:1",
+                                   "a b", "a%2Fb" }) do
+            local ok, err = pcall(b.head, b, bucket, "k")
+            assert.is_false(ok)
+            assert.is_truthy(tostring(err):find("bucket name", 1, true),
+                             err)
+            assert.has_error(function() b:presign(bucket, "k", {}) end)
+         end
+         assert.are.equal(n, #fake.requests)
+         -- GCS allows "_", S3 allows upper case in old buckets
+         assert.has_no_error(function() b:head("a_b.C-1", "k") end)
       end)
 
       it("refuses an unknown field of cfg", function()

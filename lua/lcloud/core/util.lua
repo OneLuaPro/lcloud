@@ -34,7 +34,9 @@ end
 -- @treturn string
 function M.uriEncode(s, keepSlash)
    s = tostring(s)
-   local out = s:gsub("[^%w%-%._~/]", function(c)
+   -- spelled out: %w follows the locale of the C library and may take
+   -- bytes above 127 for letters (e.g. after os.setlocale(""))
+   local out = s:gsub("[^A-Za-z0-9%-%._~/]", function(c)
                          return string.format("%%%02X", c:byte())
    end)
    if not keepSlash then out = out:gsub("/", "%%2F") end
@@ -208,6 +210,18 @@ local function tmpDir()
    return ((dir or "/tmp"):gsub("[/\\]+$", ""))
 end
 
+--- A name for a temporary file, which is not created.
+-- `lcloud-<time>-<random>.tmp` in `TEMP`, `TMP` or `TMPDIR` (Windows)
+-- or `TMPDIR`, `TEMP` or `TMP` (others), else in `/tmp`. The random
+-- part has 64 bits from OpenSSL, not from `math.random`, so processes
+-- with the same `math.randomseed` get different names.
+-- @treturn string
+function M.tmpName()
+   local crypto = require("lcloud.core.crypto")
+   return string.format("%s/lcloud-%d-%s.tmp", tmpDir(), os.time(),
+                        crypto.hex(crypto.random(8)))
+end
+
 --- Make a temporary file for data of the user.
 --
 -- Outside Windows, the file is created at once, empty, readable only
@@ -218,15 +232,11 @@ end
 -- by its name, but must not delete and make it anew.
 --
 -- On Windows, where `TEMP` belongs to the user, the file is not
--- created; its name is `lcloud-<time>-<random>.tmp` in `TEMP`, `TMP`
--- or `TMPDIR`.
+-- created; its name comes from `tmpName`.
 -- @treturn ?string the file name
 -- @treturn ?string message, when no file could be made
 function M.tmpFile()
-   if windows then
-      return string.format("%s/lcloud-%d-%06d.tmp", tmpDir(), os.time(),
-                           math.random(0, 999999))
-   end
+   if windows then return M.tmpName() end
    -- fs_mkstemp came with libuv 1.34; an older luv takes os.tmpname
    if luv and luv.fs_mkstemp then
       local fd, path = luv.fs_mkstemp(tmpDir() .. "/lcloud-XXXXXX")

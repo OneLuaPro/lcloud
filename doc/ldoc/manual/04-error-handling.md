@@ -43,6 +43,10 @@ test this field</td></tr>
 <td>whether a new attempt makes sense</td></tr>
 <tr><td><code>requestId</code></td>
 <td>the provider's id of the request, for its support</td></tr>
+<tr><td><code>abortFailed</code></td>
+<td><code>true</code> when a multipart upload failed and removing it
+failed too, so parts may be left at the provider; the message ends in
+<code>; abort failed: ...</code></td></tr>
 </table>
 
 ## Kinds

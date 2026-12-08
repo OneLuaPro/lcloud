@@ -133,4 +133,28 @@ describe("lcloud over core.http", function()
          assert.are.equal(3000000, size)
          checkCalls(calls, 3000000)
       end)
+
+   describe("an error raised in a progress function", function()
+      local function boom(done)
+         if done > 0 then error("boom", 0) end
+      end
+
+      it("goes through curl to the caller of read", function()
+         assert.has_error(function()
+               fs:read("srv://b/100000", { progress = boom })
+         end, "boom")
+         -- the client still works
+         assert.are.equal(10, #assert(fs:read("srv://b/10")))
+      end)
+
+      it("goes through curl and leaves no part file", function()
+         local target = files.tmpFile("old")
+         assert.has_error(function()
+               fs:download("srv://b/3000000", target, { progress = boom })
+         end, "boom")
+         assert.is_nil(files.readFile(target .. ".lcloud-part"))
+         assert.are.equal("old", files.readFile(target))
+         os.remove(target)
+      end)
+   end)
 end)
