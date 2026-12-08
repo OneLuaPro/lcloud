@@ -394,6 +394,36 @@ describe("s3 specifics", function()
          assert.is_nil(r.next)
       end)
 
+      it("fails a truncated listing without a token", function()
+         -- the answer of a service that only knows ListObjects
+         -- version 1: NextMarker instead of NextContinuationToken
+         local v1 = listing(nil):gsub("<IsTruncated>false</IsTruncated>",
+                                      "<IsTruncated>true</IsTruncated>"
+                                         .. "<NextMarker>p/a&amp;b.txt"
+                                         .. "</NextMarker>")
+         fake:inject(function()
+               return 200, { ["x-amz-request-id"] = "R4" }, v1
+         end)
+         local info, msg = failure("Server", b:list(BUCKET, "p/", {}))
+         assert.are.equal("BadResponse", info.code)
+         assert.are.equal("R4", info.requestId)
+         assert.is_truthy(msg:find("continuation token", 1, true), msg)
+         -- an empty token is no token either
+         fake:inject(function() return 200, {}, listing("") end)
+         info = failure("Server", b:list(BUCKET, "p/", {}))
+         assert.are.equal("BadResponse", info.code)
+      end)
+
+      it("deletes nothing when the listing is cut off", function()
+         assert(b:put(BUCKET, "cut/a", "a", {}))
+         assert(b:put(BUCKET, "cut/b", "b", {}))
+         fake:inject(function() return 200, {}, listing("") end)
+         local info = failure("Server", b:deleteTree(BUCKET, "cut/"))
+         assert.are.equal("BadResponse", info.code)
+         assert.is_table(fake.buckets[BUCKET].objects["cut/a"])
+         assert.is_table(fake.buckets[BUCKET].objects["cut/b"])
+      end)
+
       it("sends ranges as AWS expects them", function()
          assert(b:put(BUCKET, "r.txt", "0123456789", {}))
          assert.are.equal("0", b:get(BUCKET, "r.txt", { range = { 0, 0 } }))

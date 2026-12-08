@@ -762,7 +762,9 @@ end
 -- `token` (the `next` of the page before)
 -- @treturn ?tab `{items, prefixes, next}`; `items[i]` is `{key, size,
 -- modification, etag}`, `prefixes[i]` a string, `next` the token of
--- the next page or `nil`
+-- the next page or `nil`; a truncated page without a token (a service
+-- that answers in the format of ListObjects version 1) fails with kind
+-- `Server` and code `BadResponse` rather than end the listing early
 -- @treturn ?string message
 -- @treturn ?tab info
 function Backend:list(bucket, prefix, o)
@@ -778,11 +780,10 @@ function Backend:list(bucket, prefix, o)
       query["max-keys"] = tostring(o.maxKeys)
    end
    if o.token then query["continuation-token"] = o.token end
-   local res, msg, info = self:callXml({ method = "GET", bucket = bucket,
-                                         query = query,
-                                         idempotent = true },
-                                       "ListBucketResult")
-   if not res then return nil, msg, info end
+   local res, h, info = self:callXml({ method = "GET", bucket = bucket,
+                                       query = query, idempotent = true },
+                                     "ListBucketResult")
+   if not res then return nil, h, info end
    local encoded = xml.text(res, "EncodingType") == "url"
    local function key(s)
       if encoded then return urlDecode(s) end
@@ -802,6 +803,14 @@ function Backend:list(bucket, prefix, o)
    end
    if xml.text(res, "IsTruncated") == "true" then
       out.next = xml.text(res, "NextContinuationToken")
+      if not out.next or out.next == "" then
+         -- going on would leave the rest out without a word, and
+         -- rm{recursive} would report success
+         return self:fail(self.provider .. ": truncated listing of "
+                             .. bucket .. " without a continuation token",
+                          { kind = "Server", code = "BadResponse",
+                            status = 200, requestId = self:requestIdOf(h) })
+      end
    end
    return out
 end
