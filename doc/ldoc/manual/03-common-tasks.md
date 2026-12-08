@@ -60,7 +60,7 @@ for _, e in ipairs(assert(fs:ls("s3://bucket/2026/"))) do
    print(e.mode, e.size, e.name)          -- "file" or "directory"
 end
 
-for uri, e in fs:glob("s3://bucket/logs/**/*.csv") do
+for uri, e in assert(fs:glob("s3://bucket/logs/**/*.csv")) do
    print(uri, e.size)
 end
 
@@ -205,3 +205,10 @@ appends the file name, as `fs:upload` does, and `dir:read()` raises an
 error. `name()` drops the slash, `parent()` returns a directory, and
 `/` and `join` work with and without it. Empty segments (`//`) are
 dropped; `s3://bucket/` and `s3://bucket` are the same path.
+
+So a key with an empty segment, such as `a//b`, cannot be named by a
+`CloudPath`: `fs:path("s3://bucket/a//b")` is the path of `a/b`, a
+different object. The methods of `fs` take the URI as it is:
+`fs:read("s3://bucket/a//b")` reads the key `a//b`, and
+`fs:read("s3://bucket//k")` the key `/k`. `fs:ls` returns such keys
+with URIs that work with `fs`, but not with `fs:path`.

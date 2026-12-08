@@ -19,7 +19,9 @@
 -- to a directory path append the file name, as `fs:upload` and
 -- `fs:copy` do, and `read` or `rm` without `recursive` on one raise an
 -- error. Empty segments (`//`) are dropped, and a bucket has one form:
--- `s3://b/` is `s3://b`.
+-- `s3://b/` is `s3://b`. A key with an empty segment, such as `a//b`,
+-- can therefore not be named by a path; the methods of `fs` take such
+-- a URI as it is.
 -- @module lcloud.path
 
 local M = {}

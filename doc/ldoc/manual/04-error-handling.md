@@ -40,7 +40,8 @@ test this field</td></tr>
 <tr><td><code>status</code></td>
 <td>the HTTP status, if a response came</td></tr>
 <tr><td><code>retryable</code></td>
-<td>whether a new attempt makes sense</td></tr>
+<td>whether a later new attempt can succeed; lcloud has already
+repeated the request where it could (see Retries below)</td></tr>
 <tr><td><code>requestId</code></td>
 <td>the provider's id of the request, for its support</td></tr>
 <tr><td><code>abortFailed</code></td>
@@ -113,6 +114,23 @@ yet. There are up to `retries` repeats (default 3). The wait doubles
 from 0.5 s with some randomness, up to 30 s; a `Retry-After` of the
 service wins, also capped at 30 s. A failure that reaches the script
 has gone through these repeats already.
+
+lcloud repeats by the HTTP status (408, 429, 500, 502, 503, 504) and
+on failures of the network, not by the provider's code; the one
+exception is an answer of 200 with an error document from S3 or Cloud
+Storage, which is repeated when its code is retryable. So
+`info.retryable` describes the failure, not what lcloud did: it can be
+`true` for a request that lcloud did not repeat, such as S3's
+`RequestTimeout`, which comes with status 400. A script that wants to
+try once more after `retryable` may do so; lcloud has then used its
+repeats already, or had none for that failure.
+
+A download is not repeated once the first byte of the object has
+arrived: when the connection breaks in the middle, `fs:download`,
+`fs:read` and the download half of `fs:copy` between providers fail
+with kind `Transport` or `Timeout`, and the script starts them again.
+For a large file over an unstable connection, a loop around
+`fs:download` that checks `info.retryable` does that.
 
 A timeout means no progress for `timeout` seconds (default 60), not a
 limit on the whole transfer; the same value limits connecting.

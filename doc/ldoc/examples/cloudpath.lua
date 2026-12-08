@@ -33,7 +33,7 @@ for month = 1, 3 do
    local p = root / "reports" / ("2026-%02d.csv"):format(month)
    assert(p:write(("month,%d\n"):format(month)))
 end
-for uri in (root / "reports"):glob("*.csv") do
+for uri in assert((root / "reports"):glob("*.csv")) do
    print("found", uri)
 end
 local first = root / "reports" / "2026-01.csv"

@@ -563,7 +563,13 @@ lcloud.globMatch = globMatch
 -- `[a-z]` match one character, `[!a]` negates. Only objects match,
 -- not "directories" and not placeholder objects whose keys end in `/`.
 --
---     for uri in fs:glob("s3://bucket/logs/**/*.csv") do print(uri) end
+--     for uri in assert(fs:glob("s3://bucket/logs/**/*.csv")) do
+--        print(uri)
+--     end
+--
+-- `fs:glob` returns `nil, errmsg, info` on a failure, so the call in
+-- the `for` needs `assert` (or a check before the loop); without it, a
+-- failure ends in "attempt to call a nil value".
 --
 -- The listing starts at the part of the key before the first
 -- wildcard and goes through all levels below it, so a wildcard early
@@ -870,6 +876,10 @@ end
 -- `localPath .. ".lcloud-old"` for that moment and put back when the
 -- replacement fails, so a failure leaves an existing file untouched,
 -- also an error raised in `progress`.
+--
+-- A download is not repeated once its first byte has arrived: when
+-- the connection breaks in the middle, it fails (with `retryable`
+-- set), and the script can start it again.
 -- @string uri the object; must not end in `/`
 -- @string localPath the file; ending in `/` or `\`, the object name is
 -- appended (its part after the last `/` or `\`)
