@@ -9,6 +9,21 @@ between retries, and lua-cjson, for the token response of an Azure
 service principal; OneLuaPro brings all of them. lcloud is released
 under the MIT license.
 
+On Windows, lcloud comes with OneLuaPro. On Linux and macOS,
+`luarocks make lcloud-scm-1.rockspec` in the root of the repository
+installs it with Lua-cURLv3 and lua-openssl; building those needs the
+development files of libcurl and OpenSSL (on Debian and Ubuntu the
+packages `libcurl4-openssl-dev` and `libssl-dev`). Debian and Ubuntu
+keep the headers of libcurl in a multiarch directory, so install
+Lua-cURLv3 first and name it (here for x86-64; add
+`CURL_LIBDIR=/usr/lib/x86_64-linux-gnu` if the library is not found
+either):
+
+```
+luarocks install lua-curl CURL_INCDIR=/usr/include/x86_64-linux-gnu
+luarocks make lcloud-scm-1.rockspec
+```
+
 ## Quick start
 
 ```lua

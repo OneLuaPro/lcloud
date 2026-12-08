@@ -223,6 +223,25 @@ describe("core.http", function()
       assert.are.equal(3, #sleeps)
    end)
 
+   it("takes the repeats from a shared budget", function()
+      local budget = { left = 3 }
+      local status, headers = client:request({
+            url = base .. "/flaky/budget1/2", idempotent = true,
+            budget = budget })
+      assert.are.equal(200, status)
+      assert.are.equal("3", headers["x-attempts"])
+      assert.are.equal(1, budget.left)
+      -- the next request has one repeat left
+      status = client:request({ url = base .. "/flaky/budget2/5",
+                                idempotent = true, budget = budget })
+      assert.are.equal(503, status)
+      assert.are.equal(0, budget.left)
+      assert.are.equal(3, #sleeps)
+      assert.has_error(function()
+            client:request({ url = base .. "/echo", budget = { left = "1" } })
+      end)
+   end)
+
    it("does not repeat with a source that cannot rewind", function()
       local src = stream.stringSource("x")
       src.rewind = nil

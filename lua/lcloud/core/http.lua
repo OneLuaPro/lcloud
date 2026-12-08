@@ -152,6 +152,10 @@ local function checkRequest(req)
    if req.body ~= nil and type(req.body) ~= "string" then
       error("request body must be a string", 3)
    end
+   if req.budget ~= nil and (type(req.budget) ~= "table"
+                             or math.type(req.budget.left) ~= "integer") then
+      error("request budget must be {left = <integer>}", 3)
+   end
    if req.source ~= nil and (type(req.source) ~= "table"
                              or type(req.source.read) ~= "function"
                              or type(req.source.size) ~= "number") then
@@ -327,6 +331,11 @@ end
 -- `Retry-After` is honored up to `defaults.maxDelay`; otherwise the
 -- wait doubles from 0.5 s with some randomness, up to the same limit.
 --
+-- The repeats come from a budget, `retries` by default. A backend that
+-- repeats some answers itself (S3 answers 200 with an error document
+-- now and then) passes one budget to all its requests, so that one
+-- operation sends at most `retries + 1` requests in all.
+--
 -- An HTTP status is not a failure here: any response is returned, and
 -- the backend maps it.
 --
@@ -341,14 +350,16 @@ end
 -- it, the body is returned as a string
 -- @func[opt] req.progress `function(done, total)`; `false` aborts
 -- @bool[opt] req.idempotent whether the request may be repeated
+-- @tab[opt] req.budget `{left = n}`, the repeats still allowed, shared
+-- with other requests; each repeat takes one; default a fresh budget
+-- of `retries`
 -- @treturn ?int status
 -- @treturn tab|string headers with lower-case names, or the message
 -- @treturn ?string|tab body (`nil` when sunk), or the info table
 function Client:request(req)
    checkRequest(req)
-   local attempt = 0
+   local budget = req.budget or { left = self.retries }
    while true do
-      attempt = attempt + 1
       local status, headers, body, sunk = self:once(req)
       local retryable
       if status then
@@ -357,7 +368,7 @@ function Client:request(req)
          retryable = body.retryable
       end
       local canRetry = retryable and req.idempotent and not sunk
-         and attempt <= self.retries
+         and budget.left > 0
       if canRetry and req.source then
          canRetry = type(req.source.rewind) == "function"
             and req.source.rewind() == true
@@ -366,7 +377,10 @@ function Client:request(req)
          if status then return status, headers, body end
          return nil, headers, body
       end
-      self.sleep(self:delay(attempt, status and headers or nil))
+      budget.left = budget.left - 1
+      -- the wait grows with the repeats taken from the budget so far
+      self.sleep(self:delay(math.max(1, self.retries - budget.left),
+                            status and headers or nil))
    end
 end
 

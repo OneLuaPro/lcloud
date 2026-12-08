@@ -921,7 +921,8 @@ end
 -- @string uri the object; must not end in `/`
 -- @tab[opt] opts
 -- @int[opt=3600] opts.expires validity in seconds, at least 1;
--- fractions are cut off
+-- fractions are cut off; the end must be a date the system can
+-- represent (before the year 10000, on Windows before 3001)
 -- @string[opt="GET"] opts.method `"GET"` or `"PUT"`
 -- @treturn ?string the URL
 -- @treturn ?string message
@@ -939,11 +940,21 @@ function Fs:presign(uri, opts)
    if type(expires) ~= "number" or expires ~= expires then
       error("presign: expires must be a number", 2)
    end
-   expires = math.floor(expires)
-   if expires < 1 then
+   local whole = math.tointeger(math.floor(expires))
+   if whole and whole < 1 then
       error("presign: expires must be at least 1 second", 2)
    end
-   return b:presign(bucket, key, { expires = expires, method = method })
+   -- the end must be a date the providers can write (a year with four
+   -- digits); os.date raises an error for what it cannot represent
+   local now = os.time()
+   local ok, d = false, nil
+   if whole and whole <= math.maxinteger - now then
+      ok, d = pcall(os.date, "!*t", now + whole)
+   end
+   if not (ok and type(d) == "table" and d.year <= 9999) then
+      error("presign: expires is out of range", 2)
+   end
+   return b:presign(bucket, key, { expires = whole, method = method })
 end
 
 --- A `CloudPath` for a URI.

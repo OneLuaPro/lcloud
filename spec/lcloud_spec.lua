@@ -707,6 +707,16 @@ describe("lcloud", function()
          assert.has_error(function()
                fs:presign("mem://b/x", { expires = 0.5 })
          end)
+         -- values that no date can hold are misuse, not a raw error
+         for _, e in ipairs({ math.huge, 2 ^ 63, math.maxinteger,
+                              1e15 }) do
+            local ok, err = pcall(function()
+                  fs:presign("mem://b/x", { expires = e })
+            end)
+            assert.is_false(ok)
+            assert.truthy(tostring(err):find("lcloud_spec.lua:%d+: "
+                                                .. "presign: expires"), err)
+         end
          assert.are.equal("memory://b/x?method=GET&expires=1",
                           fs:presign("mem://b/x", { expires = 1.9 }))
       end)

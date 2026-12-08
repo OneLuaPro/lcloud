@@ -505,6 +505,31 @@ describe("s3 specifics", function()
             assert.is_true(b:mpAbort(h))
       end)
 
+      it("shares one budget of repeats with the client", function()
+         -- a real core.http client whose single attempts are replaced:
+         -- 500 and 200 with an error document by turns; the repeats of
+         -- the client (500) and of the backend (200) together stay
+         -- within retries
+         local real = require("lcloud.core.http")
+         local rb = load(real, awsCfg({ endpoint = "http://127.0.0.1:9" }))
+         local sent = 0
+         rb.http.sleep = function() end
+         rb.http.once = function()
+            sent = sent + 1
+            local doc = "<Error><Code>InternalError</Code>"
+               .. "<Message>again</Message></Error>"
+            if sent % 2 == 1 then return 500, {}, doc, false end
+            return 200, {}, doc, false
+         end
+         failure("Server", rb:mpComplete({ bucket = BUCKET, key = "k",
+                                           id = "u",
+                                           etags = { [1] = '"a"' } }))
+         assert.are.equal(rb.http.retries + 1, sent)
+         sent = 0
+         failure("Server", rb:copy(BUCKET, "a", BUCKET, "b"))
+         assert.are.equal(rb.http.retries + 1, sent)
+      end)
+
       it("does not repeat an error in a 200 that cannot pass",
          function()
             local h = assert(b:mpCreate(BUCKET, "mp.bin", {}))

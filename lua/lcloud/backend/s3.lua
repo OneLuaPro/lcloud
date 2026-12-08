@@ -438,7 +438,7 @@ function Backend:call(r)
          url = base .. path .. (qs ~= "" and ("?" .. qs) or ""),
          headers = headers, body = r.body, source = r.source,
          sink = r.sink, progress = r.progress,
-         idempotent = r.idempotent,
+         idempotent = r.idempotent, budget = r.budget,
    })
    if not status then
       body.provider = body.provider or self.provider
@@ -455,14 +455,14 @@ end
 --
 -- S3 may answer 200 with an error document, e.g. InternalError for
 -- CompleteMultipartUpload and CopyObject. Such an answer of an
--- idempotent request is repeated like a failed status: up to
--- `retries` times, when its kind is retryable, with the wait of the
--- client.
+-- idempotent request is repeated like a failed status, when its kind
+-- is retryable, with the wait of the client. These repeats and those
+-- of the client share one budget, so one call sends at most
+-- `retries + 1` requests.
 function Backend:callXml(r, top)
    local status, h, body, doc
-   local attempt = 0
+   r.budget = r.budget or { left = self.http.retries }
    while true do
-      attempt = attempt + 1
       status, h, body = self:call(r)
       if not status then return nil, h, body end
       doc = xml.parse(body or "")
@@ -470,11 +470,12 @@ function Backend:callXml(r, top)
       local _, fmsg, finfo = self:failure(status, h, body,
                                           r.bucket .. "/"
                                              .. (r.key or ""))
-      if not (r.idempotent and finfo.retryable
-              and attempt <= self.http.retries) then
+      if not (r.idempotent and finfo.retryable and r.budget.left > 0) then
          return nil, fmsg, finfo
       end
-      self.http.sleep(self.http:delay(attempt, h))
+      r.budget.left = r.budget.left - 1
+      local repeats = math.max(1, self.http.retries - r.budget.left)
+      self.http.sleep(self.http:delay(repeats, h))
    end
    local node = doc and xml.find(doc, top)
    if not node then
