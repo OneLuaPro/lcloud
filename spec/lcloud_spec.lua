@@ -477,11 +477,12 @@ describe("lcloud", function()
          assert(fs:write("mem://b/r.txt", "new"))
          local dst = tmpFile("old")
          -- luacheck: push ignore 122
+         -- only the move of the new data onto the target fails
          local rename = os.rename
-         local renames = 0
          os.rename = function(a, c)
-            renames = renames + 1
-            if renames == 2 then return nil, "rename denied" end
+            if a == dst .. ".lcloud-part" then
+               return nil, "rename denied"
+            end
             return rename(a, c)
          end
          local ok, r, msg, info = pcall(fs.download, fs, "mem://b/r.txt",
@@ -503,7 +504,34 @@ describe("lcloud", function()
          os.remove(dst)
       end)
 
-      it("reports a target that cannot be moved aside", function()
+      it("replaces a file in one rename outside Windows", function()
+         -- on Windows the old file is moved aside first
+         local windows = package.config:sub(1, 1) == "\\"
+         assert(fs:write("mem://b/r.txt", "new"))
+         local dst = tmpFile("old")
+         -- luacheck: push ignore 122
+         local rename = os.rename
+         local moves = {}
+         os.rename = function(a, c)
+            moves[#moves + 1] = a:sub(#dst + 1) .. ">" .. c:sub(#dst + 1)
+            return rename(a, c)
+         end
+         local ok, r, msg = pcall(fs.download, fs, "mem://b/r.txt", dst)
+         os.rename = rename
+         -- luacheck: pop
+         assert.is_true(ok, r)
+         assert.is_true(r, msg)
+         assert.are.equal("new", readFile(dst))
+         assert.is_nil(readFile(dst .. ".lcloud-old"))
+         if windows then
+            assert.are.same({ ">.lcloud-old", ".lcloud-part>" }, moves)
+         else
+            assert.are.same({ ".lcloud-part>" }, moves)
+         end
+         os.remove(dst)
+      end)
+
+      it("reports a target that cannot be replaced", function()
          assert(fs:write("mem://b/r.txt", "new"))
          local dst = tmpFile("old")
          -- luacheck: push ignore 122

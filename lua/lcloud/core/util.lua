@@ -199,6 +199,9 @@ end
 
 local windows = package.config:sub(1, 1) == "\\"
 
+--- Whether lcloud runs on Windows.
+M.windows = windows
+
 -- the directory for temporary files, without a trailing separator
 local function tmpDir()
    local dir

@@ -810,9 +810,10 @@ function Fs:upload(localPath, uri, opts)
                        end, opts, provider, chunkSize)
 end
 
--- move `part` to `target`; an existing target is moved aside first
--- (a rename onto an existing file fails on Windows) and put back when
--- the move fails
+-- move `part` to `target`. Outside Windows a rename replaces an
+-- existing target in one step, so the target is never missing. On
+-- Windows a rename onto an existing file fails; there the target is
+-- moved aside first and put back when the move fails.
 local function replaceFile(part, target)
    local old
    local f = io.open(target, "rb")
@@ -826,12 +827,14 @@ local function replaceFile(part, target)
          return stream.localFailure(target .. ": " .. tostring(rerr),
                                     "WriteError")
       end
-      old = target .. ".lcloud-old"
-      os.remove(old)
-      local ok, err = os.rename(target, old)
-      if not ok then
-         os.remove(part)
-         return stream.localFailure(err, "WriteError")
+      if util.windows then
+         old = target .. ".lcloud-old"
+         os.remove(old)
+         local ok, err = os.rename(target, old)
+         if not ok then
+            os.remove(part)
+            return stream.localFailure(err, "WriteError")
+         end
       end
    end
    local ok, err = os.rename(part, target)
@@ -872,10 +875,11 @@ end
 
 --- Download an object into a local file.
 -- The data goes to `localPath .. ".lcloud-part"` first and replaces
--- the target at the end; an existing file is moved to
--- `localPath .. ".lcloud-old"` for that moment and put back when the
--- replacement fails, so a failure leaves an existing file untouched,
--- also an error raised in `progress`.
+-- the target at the end, so a failure leaves an existing file
+-- untouched, also an error raised in `progress`. Outside Windows the
+-- replacement is one atomic rename. On Windows, an existing file is
+-- moved to `localPath .. ".lcloud-old"` for that moment and put back
+-- when the replacement fails.
 --
 -- A download is not repeated once its first byte has arrived: when
 -- the connection breaks in the middle, it fails (with `retryable`
