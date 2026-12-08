@@ -573,7 +573,7 @@ describe("azure backend, offline", function()
                if rec.method == "HEAD" then
                   return 404, { ["x-ms-error-code"] = "BlobNotFound" }
                end
-               return 201, {}
+               return 201, { etag = '"0x1"' }
             end
             -- parts of 4 bytes, so that 10 bytes go up in three parts
             b.limits.minPart, b.limits.maxSinglePut = 4, 8
@@ -661,13 +661,152 @@ describe("azure backend, offline", function()
             if rec.method == "HEAD" then
                return 404, { ["x-ms-error-code"] = "BlobNotFound" }
             end
-            return 201, {}
+            return 201, { etag = '"0x1"' }
          end
          local h = assert(b:mpCreate("cont", "ab.bin", {}))
          assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
          assert.is_true(b:mpAbort(h))
          local h2 = assert(b:mpCreate("cont", "ab2.bin", {}))
          assert.is_true(b:mpAbort(h2))
+      end)
+
+      it("deletes only its own empty blob on abort (N13)", function()
+         for _, deleteStatus in ipairs({ 202, 412 }) do
+            fake.requests = {}
+            fake.route = function(rec)
+               if rec.method == "HEAD" then
+                  return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+               end
+               if rec.url:find("comp=blocklist", 1, true) then
+                  return 201, { etag = '"0xMINE"' }
+               end
+               if rec.method == "DELETE" then
+                  if deleteStatus == 412 then
+                     return 412, { ["x-ms-error-code"] = "ConditionNotMet" },
+                        "<Error><Code>ConditionNotMet</Code></Error>"
+                  end
+                  return 202, {}
+               end
+               return 201, {}
+            end
+            local h = assert(b:mpCreate("cont", "race.bin", {}))
+            assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+            -- 412: another writer put a blob there since; it stays, and
+            -- the abort still counts as done
+            assert.is_true(b:mpAbort(h))
+            local del = fake.last()
+            assert.are.equal("DELETE", del.method)
+            assert.are.equal('"0xMINE"', hdr(del.headers, "If-Match"))
+         end
+      end)
+
+      it("deletes on abort as delete does, and repeats safely", function()
+         fake.route = function(rec)
+            if rec.method == "HEAD" then
+               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+            end
+            if rec.url:find("comp=blocklist", 1, true) then
+               return 201, { etag = '"0xMINE"' }
+            end
+            if rec.method == "DELETE" then
+               return 404, { ["x-ms-error-code"] = "ContainerNotFound" },
+                  errorXml("ContainerNotFound")
+            end
+            return 201, {}
+         end
+         local h = assert(b:mpCreate("cont", "gone.bin", {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+         local ok, _, info = b:mpAbort(h)
+         assert.is_nil(ok)
+         assert.are.equal("ContainerNotFound", info.code)
+         local del = fake.last()
+         assert.are.equal("DELETE", del.method)
+         assert.are.equal("include",
+                          hdr(del.headers, "x-ms-delete-snapshots"))
+         assert.is_true(del.idempotent)
+      end)
+
+      it("keeps the empty blob when the commit has no ETag", function()
+         fake.route = function(rec)
+            if rec.method == "HEAD" then
+               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+            end
+            return 201, {}
+         end
+         local h = assert(b:mpCreate("cont", "noetag.bin", {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+         local ok, _, info = b:mpAbort(h)
+         assert.is_nil(ok)
+         assert.are.equal("Server", info.kind)
+         assert.are.equal("BadResponse", info.code)
+         for _, r in ipairs(fake.requests) do
+            assert.are_not.equal("DELETE", r.method)
+         end
+      end)
+
+      it("repeats the delete of its empty blob on a second abort",
+         function()
+            local deletes = 0
+            fake.route = function(rec)
+               if rec.method == "HEAD" then
+                  return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+               end
+               if rec.url:find("comp=blocklist", 1, true) then
+                  return 201, { etag = '"0xMINE"' }
+               end
+               if rec.method == "DELETE" then
+                  deletes = deletes + 1
+                  if deletes == 1 then
+                     return 500, { ["x-ms-error-code"] = "InternalError" },
+                        errorXml("InternalError")
+                  end
+                  return 202, {}
+               end
+               return 201, {}
+            end
+            local h = assert(b:mpCreate("cont", "retry.bin", {}))
+            assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+            local ok, _, info = b:mpAbort(h)
+            assert.is_nil(ok)
+            assert.are.equal("Server", info.kind)
+            -- the second abort deletes again, with the same condition,
+            -- and sends nothing else
+            local n = #fake.requests
+            assert.is_true(b:mpAbort(h))
+            assert.are.equal(n + 1, #fake.requests)
+            local del = fake.last()
+            assert.are.equal("DELETE", del.method)
+            assert.are.equal('"0xMINE"', hdr(del.headers, "If-Match"))
+            -- done: a third abort sends nothing
+            assert.is_true(b:mpAbort(h))
+            assert.are.equal(n + 1, #fake.requests)
+         end)
+
+      it("fails a second abort after a commit without ETag", function()
+         local committed = false
+         fake.route = function(rec)
+            if rec.method == "HEAD" then
+               -- the empty blob of the first abort is there
+               if committed then
+                  return 200, { ["content-length"] = "0",
+                                ["last-modified"] = HTTP_DATE }
+               end
+               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+            end
+            if rec.url:find("comp=blocklist", 1, true) then
+               committed = true
+            end
+            return 201, {}
+         end
+         local h = assert(b:mpCreate("cont", "twice.bin", {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
+         assert.is_nil((b:mpAbort(h)))
+         local n = #fake.requests
+         local ok, msg, info = b:mpAbort(h)
+         assert.is_nil(ok)
+         assert.matches("no ETag", msg)
+         assert.are.equal("BadResponse", info.code)
+         assert.are.equal(n, #fake.requests, "no new request")
       end)
 
       it("leaves an existing blob alone on abort", function()
@@ -687,6 +826,23 @@ describe("azure backend, offline", function()
             assert.is_nil(r.url:find("comp=blocklist", 1, true))
          end
       end)
+
+      it("limits a presigned URL to https on an https endpoint (N12c)",
+         function()
+            local url = assert(b:presign("cont", "a.txt", { expires = 60 }))
+            local q = select(4, splitUrl(url))
+            assert.are.equal("https", q.spr)
+            assert.are.equal(serviceSasSig(KEY, q, "/blob/acc/cont/a.txt"),
+                             q.sig)
+            -- Azurite and other emulators speak http: no spr there
+            local dev = new({ accountName = DEV_ACCOUNT,
+                              accountKey = DEV_KEY,
+                              endpoint = "http://127.0.0.1:10000/"
+                                 .. DEV_ACCOUNT })
+            url = assert(dev:presign("cont", "a.txt", { expires = 60 }))
+            q = select(4, splitUrl(url))
+            assert.is_nil(q.spr)
+         end)
 
       it("presigns with a service SAS", function()
          local url = assert(b:presign("cont", "dir/p q.txt",
@@ -1086,6 +1242,55 @@ describe("azure backend, offline", function()
       local b
       before_each(function()
          b = new({ connectionString = CS })
+      end)
+
+      it("refuses an endpoint other than http or https (N12b)",
+         function()
+            for _, ep in ipairs({ "ftp://acc.example/", "file:///tmp/x",
+                                  "acc.blob.core.windows.net" }) do
+               assert.has_error(function()
+                     new({ accountName = ACCOUNT, accountKey = KEY,
+                           endpoint = ep })
+               end)
+            end
+            assert.has_error(function()
+                  new({ connectionString = "BlobEndpoint=gopher://x/;"
+                           .. "AccountName=acc;AccountKey=" .. KEY })
+            end)
+            local up = new({ accountName = ACCOUNT, accountKey = KEY,
+                             endpoint = "HTTPS://acc.example" })
+            fake.route = function() return 200, {}, "x" end
+            assert(up:get("cont", "a.txt"))
+            assert.truthy(fake.last().url:find("^https://acc%.example/"))
+         end)
+
+      it("drops blanks around the account key", function()
+         for _, key in ipairs({ KEY .. " ", " " .. KEY, KEY .. "\r\n",
+                                "\t" .. KEY .. " \n" }) do
+            fake.requests = {}
+            local kb = new({ accountName = ACCOUNT, accountKey = key })
+            fake.route = function() return 200, {}, "x" end
+            assert(kb:get("cont", "a.txt"))
+            local cb = new({ connectionString = "AccountName=acc;"
+                                .. "AccountKey=" .. key })
+            assert(cb:get("cont", "a.txt"))
+            for _, rec in ipairs(fake.requests) do
+               assertSigned(rec)
+            end
+         end
+      end)
+
+      it("refuses an account key that is not Base64 (N12d)", function()
+         for _, key in ipairs({ "not base64!", "abc", "####", "abcd!",
+                                "ab cd", "ab=c", "YQ", "a2V5\na2V5", "   " }) do
+            assert.has_error(function()
+                  new({ accountName = ACCOUNT, accountKey = key })
+            end, "azure: the account key is not Base64")
+            assert.has_error(function()
+                  new({ connectionString = "AccountName=acc;AccountKey="
+                           .. key })
+            end, "azure: the account key is not Base64")
+         end
       end)
 
       it("refuses unknown cfg fields", function()

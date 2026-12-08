@@ -17,9 +17,10 @@
 --
 -- Optional: `endpoint`, the blob endpoint URL (default
 -- `https://<accountName>.blob.core.windows.net`; a path after the host,
--- as with Azurite, is kept), and `authority`, the Azure AD host (default
+-- as with Azurite, is kept; `https://` or, for emulators only,
+-- `http://`), and `authority`, the Azure AD host (default
 -- `https://login.microsoftonline.com`). Any other field raises an
--- error.
+-- error, and so does an account key that is not Base64.
 --
 -- `presign` works only with an account key; with a SAS token or a
 -- service principal it returns `NotSupported`.
@@ -189,16 +190,19 @@ end
 -- @string perm permissions, e.g. `"r"` or `"cw"`
 -- @string expiry ISO 8601 time, e.g. `2025-12-05T12:00:00Z`
 -- @string[opt] version the signed version; default `M.version`
+-- @string[opt] protocol the signed protocol, e.g. `"https"`; without
+-- it, the SAS allows HTTP and HTTPS
 -- @treturn string the query string, without `?`
-function M.blobSas(account, key, container, blob, perm, expiry, version)
+function M.blobSas(account, key, container, blob, perm, expiry, version,
+                   protocol)
    version = version or M.version
    local resource = "/blob/" .. account .. "/" .. container .. "/" .. blob
    local toSign = table.concat({
-         perm, "", expiry, resource, "", "", "", version, "b", "", "",
-         "", "", "", "", "" }, "\n")
+         perm, "", expiry, resource, "", "", protocol or "", version, "b",
+         "", "", "", "", "", "", "" }, "\n")
    local sig = crypto.base64(crypto.hmac(crypto.unbase64(key), toSign))
    return util.queryString({ sp = perm, se = expiry, sv = version,
-                             sr = "b", sig = sig })
+                             sr = "b", spr = protocol, sig = sig })
 end
 
 -- the settings from the environment
@@ -312,16 +316,32 @@ function M.new(cfg, opts)
                .. " a service principal", 2)
    end
    if b.sas then b.sas = b.sas:gsub("^%?", "") end
+   if b.key then
+      -- blanks around the key, e.g. from a "set" line of a batch file,
+      -- are dropped; spelled out, since %s depends on the locale
+      b.key = b.key:match("^[ \t\r\n]*(.-)[ \t\r\n]*$")
+      -- strict: OpenSSL alone stops quietly at a bad tail ("abcd!")
+      local raw = #b.key % 4 == 0
+         and b.key:match("^[A-Za-z0-9+/]+=?=?$")
+         and crypto.unbase64(b.key)
+      if not raw or raw == "" then
+         error("azure: the account key is not Base64", 2)
+      end
+   end
 
    if not endpoint then
       if not account then error("azure: cfg needs accountName", 2) end
       endpoint = "https://" .. account .. ".blob.core.windows.net"
    end
    local scheme, host, base = endpoint:match("^(%a+)://([^/]+)(.-)/*$")
-   if not scheme then
-      error("azure: bad endpoint '" .. endpoint .. "'", 2)
+   scheme = scheme and scheme:lower()
+   -- http only for emulators such as Azurite: credentials and tokens
+   -- then travel in clear text
+   if scheme ~= "http" and scheme ~= "https" then
+      error("azure: bad endpoint '" .. endpoint
+               .. "'; it must start with http:// or https://", 2)
    end
-   b.root = scheme:lower() .. "://" .. host
+   b.root = scheme .. "://" .. host
    b.base = base
    -- without a name, the account is the first part of the path (path
    -- style, as with Azurite) or of the host
@@ -847,11 +867,37 @@ function Backend:mpComplete(h)
    return { etag = unquote(rh["etag"]) }
 end
 
+-- Delete the empty blob that an abort committed, only while it still
+-- has the ETag of that commit. As Backend:delete, but conditional: a
+-- 412 means someone else wrote the blob since, and it stays. With the
+-- condition, a repeat is safe. On a failure, the ETag stays in the
+-- handle, so that the next abort tries again.
+function Backend:deleteEmpty(h)
+   local status, msg, info = self:call({
+         method = "DELETE", container = h.container, key = h.key,
+         headers = { ["If-Match"] = h.emptyEtag,
+                     ["x-ms-delete-snapshots"] = "include" },
+         idempotent = true })
+   if not status
+      and not (info.kind == "NotFound"
+               and info.code ~= "ContainerNotFound")
+      and info.code ~= "ConditionNotMet" then
+      return nil, msg, info
+   end
+   h.emptyEtag = nil
+   h.sent = false
+   return true
+end
+
 --- Drop a multipart upload.
 -- Azure cannot delete single uncommitted blocks. When no blob exists
 -- under the key, an empty block list is committed and the blob deleted,
--- which discards the blocks. An existing blob stays untouched; Azure
--- discards its uncommitted blocks after a week.
+-- which discards the blocks. The delete carries `If-Match` with the
+-- ETag of that commit, so a blob that another writer put there in the
+-- meantime stays; without an ETag the empty blob stays and the abort
+-- fails with code `BadResponse`. When that delete fails, a later
+-- abort with the same handle repeats it. An existing blob stays
+-- untouched; Azure discards its uncommitted blocks after a week.
 -- @tab h the handle of `mpCreate`
 -- @treturn ?bool `true`
 -- @treturn ?string message
@@ -861,23 +907,43 @@ function Backend:mpAbort(h)
       error("azure: mpAbort needs an upload handle", 2)
    end
    h.parts = {}
+   -- the empty blob of a failed abort is still there; a second abort
+   -- must not take it for a blob of someone else and report success
+   if h.abortFailure then
+      return nil, h.abortFailure[1], util.copy(h.abortFailure[2])
+   end
+   -- the delete of the empty blob failed before: try it again instead
+   -- of taking that blob for one of someone else
+   if h.emptyEtag then return self:deleteEmpty(h) end
    if h.done or not h.sent then return true end
    local st, msg, info = self:head(h.container, h.key)
    if st then return true end
    if info.kind ~= "NotFound" then return nil, msg, info end
-   local status
-   status, msg, info = self:call({
+   local status, rh
+   status, rh, info = self:call({
          method = "PUT", container = h.container, key = h.key,
          query = { comp = "blocklist" },
          headers = { ["Content-Type"] = "application/xml",
                      ["If-None-Match"] = "*" },
          body = blockList(h) })
    if not status and info.kind ~= "Conflict" then
-      return nil, msg, info
+      return nil, rh, info
    end
    if status then
-      local ok, dmsg, dinfo = self:delete(h.container, h.key)
-      if not ok then return nil, dmsg, dinfo end
+      -- only our own empty blob: without its ETag nothing is deleted,
+      -- since a delete without a condition could hit another writer
+      local etag = rh["etag"]
+      if not etag or etag == "" then
+         local _, fmsg, finfo = self:fail(
+            "abort: the commit of the empty block list returned no"
+               .. " ETag; the empty blob '" .. h.key .. "' stays", {
+               kind = "Server", code = "BadResponse", status = status,
+               requestId = rh["x-ms-request-id"], retryable = false })
+         h.abortFailure = { fmsg, finfo }
+         return nil, fmsg, util.copy(finfo)
+      end
+      h.emptyEtag = etag
+      return self:deleteEmpty(h)
    end
    h.sent = false
    return true
@@ -919,9 +985,12 @@ function Backend:presign(container, key, o)
                           .. " include a SAS token", {
                           kind = "NotSupported" })
    end
+   -- over an https endpoint, the URL works only over https
+   local protocol = self.root:match("^https:") and "https" or nil
    local sas = M.blobSas(self.account, self.key, container, key,
                          method == "GET" and "r" or "cw",
-                         util.isoDate(os.time() + math.floor(expires)))
+                         util.isoDate(os.time() + math.floor(expires)),
+                         nil, protocol)
    return (self:url(container, key)) .. "?" .. sas
 end
 

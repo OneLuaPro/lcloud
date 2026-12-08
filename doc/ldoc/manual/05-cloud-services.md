@@ -50,7 +50,8 @@ parts than allowed.
   `r` for `GET`, `cw` for `PUT`); Azure sets no maximum for
   `expires`. With a SAS token or a service principal it fails with
   kind `NotSupported`: the URL would have to carry the SAS token
-  itself, with all its rights and its whole lifetime. A `PUT` to a
+  itself, with all its rights and its whole lifetime. Over an `https`
+  endpoint the URL works only over HTTPS (`spr=https`). A `PUT` to a
   presigned Azure URL must send the header
   `x-ms-blob-type: BlockBlob`.
 - Names of metadata may hold only letters, digits and `_`, and must
@@ -60,9 +61,10 @@ parts than allowed.
   to Azure.
 - Azure cannot delete single uncommitted blocks. When a multipart
   upload fails and no blob exists under the key, lcloud removes the
-  blocks by committing an empty block list and deleting the blob; an
-  existing blob is left untouched, and Azure drops its uncommitted
-  blocks after a week.
+  blocks by committing an empty block list and deleting the blob. The
+  delete names the ETag of that commit, so a blob that another writer
+  puts there in the meantime stays. An existing blob is left
+  untouched, and Azure drops its uncommitted blocks after a week.
 
 ### Hierarchical namespace
 

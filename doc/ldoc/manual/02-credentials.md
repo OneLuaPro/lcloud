@@ -81,6 +81,12 @@ and `authority`, the Azure AD host (default
 `https://login.microsoftonline.com`). The token of a service
 principal is renewed shortly before it expires.
 
+The endpoint must start with `https://` or `http://`. Use `http://`
+only for an emulator: keys, SAS tokens and Azure AD tokens then cross
+the network in clear text. Blanks and line breaks around the account
+key are dropped; a key that is not Base64 raises an error in
+`fs:auth`.
+
 ## Google Cloud Storage
 
 lcloud uses the XML API of Cloud Storage with an HMAC key.
