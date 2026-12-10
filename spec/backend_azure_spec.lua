@@ -92,26 +92,21 @@ local HTTP_TIME = util.timegm(2025, 12, 5, 12, 0, 0)
 -- offline
 
 describe("azure backend, offline", function()
-   local fake, savedHttp
+   local fake
 
+   -- the backend module, loaded afresh with the recorder as core.http
    local function load()
-      package.loaded[MODULE] = nil
-      return require(MODULE)
+      return withHttp(fake.module, function() return require(MODULE) end)
    end
 
    local function new(cfg, opts)
-      return load().new(cfg, opts or {})
+      return withHttp(fake.module, function()
+            return require(MODULE).new(cfg, opts or {})
+      end)
    end
 
    before_each(function()
       fake = recorder.new({ [ACCOUNT] = KEY, [DEV_ACCOUNT] = DEV_KEY })
-      savedHttp = package.loaded["lcloud.core.http"]
-      package.loaded["lcloud.core.http"] = fake.module
-   end)
-
-   after_each(function()
-      package.loaded["lcloud.core.http"] = savedHttp
-      package.loaded[MODULE] = nil
    end)
 
    describe("Shared Key", function()
@@ -1131,6 +1126,64 @@ describe("azure backend, offline", function()
          assert.are.equal(0, #fake.blobRequests())
       end)
 
+      it("reports an answer without access_token as BadResponse",
+         function()
+            local b = new(SP)
+            -- e.g. the sign-in page of a wrong authority or a proxy
+            fake.route = function(rec)
+               if rec.url:find("/oauth2/", 1, true) then
+                  return 200, { ["content-type"] = "text/html" },
+                     "<html><body>Sign in</body></html>"
+               end
+               return 200, {}, "x"
+            end
+            local r, msg, info = b:head("cont", "a.txt")
+            assert.is_nil(r)
+            assert.are.equal("token request: no access_token in the"
+                                .. " response (Content-Type: text/html);"
+                                .. " check authority and proxy", msg)
+            assert.are.equal("azure", info.provider)
+            assert.are.equal("Server", info.kind)
+            assert.are.equal("BadResponse", info.code)
+            assert.are.equal(200, info.status)
+            assert.is_false(info.retryable)
+            assert.are.equal(1, #tokenRequests())
+            assert.are.equal(0, #fake.blobRequests())
+      end)
+
+      it("keeps a token for an hour without expires_in", function()
+         local b = new(SP)
+         fake.route = function(rec)
+            if rec.url:find("/oauth2/", 1, true) then
+               return 200, { ["content-type"] = "application/json" },
+                  '{"token_type":"Bearer","access_token":"tok1"}'
+            end
+            return 200, { ["content-length"] = "1" }, "x"
+         end
+         assert(b:head("cont", "a.txt"))
+         assert(b:head("cont", "a.txt"))
+         assert.are.equal(1, #tokenRequests())
+         local left = b.sp.expires - os.time()
+         assert.is_true(left > 3590 and left <= 3600, tostring(left))
+      end)
+
+      it("masks the token in messages", function()
+         local b = new(SP)
+         local token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.secret"
+         local tokens = tokenRoute(3599, { token })
+         fake.route = function(rec)
+            if rec.url:find("/oauth2/", 1, true) then return tokens(rec) end
+            -- the bare token: "Bearer <token>" is masked by its form
+            local sent = hdr(rec.headers, "Authorization"):sub(8)
+            return 403, { ["x-ms-error-code"] = "AuthenticationFailed" },
+               errorXml("AuthenticationFailed", "bad token " .. sent)
+         end
+         local r, msg, info = b:get("cont", "a.txt")
+         assertFailure("Auth", r, msg, info)
+         assert.is_nil(msg:find(token, 1, true), msg)
+         assert.truthy(msg:find("bad token ***", 1, true), msg)
+      end)
+
       it("reads a token without lua-cjson", function()
          -- the backend falls back to patterns when cjson.safe is missing
          local saved = package.loaded["cjson.safe"]
@@ -1375,18 +1428,6 @@ describe("azure backend, offline", function()
          assert.are.equal(502, info.status)
       end)
 
-      it("does not give an error document to the sink", function()
-         fake.route = function()
-            return 404, { ["x-ms-error-code"] = "BlobNotFound" },
-               errorXml("BlobNotFound")
-         end
-         local wrote = false
-         assertFailure("NotFound",
-                       b:get("cont", "a.txt",
-                             { sink = function() wrote = true end }))
-         assert.is_false(wrote)
-      end)
-
       it("passes failures of the transport on", function()
          fake.route = function()
             return errors.fail("could not resolve host",
@@ -1394,14 +1435,6 @@ describe("azure backend, offline", function()
                                  code = "COULDNT_RESOLVE_HOST" })
          end
          assertFailure("Transport", b:get("cont", "a.txt"))
-      end)
-
-      it("aborts a put through progress", function()
-         fake.route = function() return 201, { etag = '"0x1"' } end
-         assertFailure("Aborted",
-                       b:put("cont", "a.txt",
-                             stream.stringSource(string.rep("x", 70000)),
-                             { progress = function() return false end }))
       end)
 
       it("masks the key in messages", function()
@@ -1683,6 +1716,60 @@ describe("azure backend against the fake Azure", function()
             end)
             assert.is_true(b:mpAbort(h))
             assert.are.equal("foreign", b:get(CONTAINER, key))
+      end)
+
+      it("keeps the blocks for an abort when the commit fails",
+         function()
+            local key = prefix .. "fail.bin"
+            local h = assert(b:mpCreate(CONTAINER, key, {}))
+            assert.is_true(b:mpPart(h, 1, stream.stringSource("block")))
+            service:inject(function(_, r)
+                  assert.are.equal("blocklist", r.query.comp)
+                  return service:error(400, "InvalidBlockList",
+                                       "The specified block list is"
+                                          .. " invalid.")
+            end)
+            local r, msg, info = b:mpComplete(h)
+            assertFailure("Invalid", r, msg, info)
+            assert.are.equal("InvalidBlockList", info.code)
+            assert.are.equal(1, service:uncommitted(CONTAINER, key))
+            assert.is_true(b:mpAbort(h))
+            assert.are.equal(0, service:uncommitted(CONTAINER, key))
+            assertFailure("NotFound", b:head(CONTAINER, key))
+      end)
+
+      it("refuses a presigned https URL over http", function()
+         assert(b:put(CONTAINER, prefix .. "s.txt", "secure", {}))
+         local url = assert(b:presign(CONTAINER, prefix .. "s.txt",
+                                      { expires = 600 }))
+         assert.truthy(url:find("spr=https", 1, true), url)
+         local status, h = service.http.request({
+               url = (url:gsub("^https:", "http:")) })
+         assert.are.equal(403, status)
+         assert.are.equal("AuthorizationProtocolMismatch",
+                          h["x-ms-error-code"])
+      end)
+
+      it("renews a token of the service shortly before it expires",
+         function()
+            -- shorter than the margin of the backend
+            service = newService({ tokenLifetime = 60 })
+            local sp = backendOf(service, SP)
+            assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
+            assert.are.equal("token", sp:get(CONTAINER, prefix .. "t.txt"))
+            assert.are.equal(2, service.tokenRequests)
+      end)
+
+      it("reports a token the service no longer takes as Auth", function()
+         local sp = backendOf(service, SP)
+         assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
+         -- the token expires at the service before the backend expects
+         for token in pairs(service.tokens) do service.tokens[token] = 0 end
+         local r, msg, info = sp:get(CONTAINER, prefix .. "t.txt")
+         assertFailure("Auth", r, msg, info)
+         assert.are.equal(401, info.status)
+         assert.are.equal("InvalidAuthenticationInfo", info.code)
+         assert.are.equal(1, service.tokenRequests)
       end)
 
       it("keeps type and metadata of a multipart upload", function()

@@ -422,7 +422,18 @@ function Backend:bearer()
       return self:fail("token request: " .. headers, resp)
    end
    local t = jsonFields(resp or "")
-   if status ~= 200 or type(t.access_token) ~= "string" then
+   if status == 200 and type(t.access_token) ~= "string" then
+      -- e.g. the HTML page of a wrong authority or of a proxy; trying
+      -- again gives the same page
+      return self:fail("token request: no access_token in the response"
+                          .. " (Content-Type: "
+                          .. tostring(headers["content-type"] or "none")
+                          .. "); check authority and proxy", {
+                          kind = "Server", code = "BadResponse",
+                          status = status, retryable = false,
+                          requestId = headers["x-ms-request-id"] })
+   end
+   if status ~= 200 then
       local kind = errors.kindOfStatus(status)
       if status == 400 or status == 401 then kind = "Auth" end
       return self:fail("token request: HTTP " .. status .. " "

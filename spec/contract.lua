@@ -330,6 +330,8 @@ return function(cfg)
                        b:put(bucket, k("ab.txt"),
                              stream.stringSource(string.rep("x", 70000)),
                              { progress = function() return false end }))
+         -- no partial object is left
+         assertFailure(provider, "NotFound", b:head(bucket, k("ab.txt")))
       end)
    end)
 end

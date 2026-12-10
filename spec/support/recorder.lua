@@ -10,7 +10,9 @@
 -- forget it; `keys` names the key of each account.
 --
 --     local fake = require("spec.support.recorder").new({ acc = KEY })
---     package.loaded["lcloud.core.http"] = fake.module
+--     local b = require("spec.support.withhttp")(fake.module, function()
+--        return require("lcloud.backend.azure").new(cfg, {})
+--     end)
 --
 -- @module spec.support.recorder
 

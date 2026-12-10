@@ -103,15 +103,29 @@ end)
 describe("core.http without a server", function()
    it("refuses CR, LF and NUL in headers", function()
       local c = http.new({ provider = "test" })
-      for _, h in ipairs({ { ["X-A"] = "a\r\nX-B: b" }, { ["X-A"] = "a\n" },
-                           { ["X-A"] = "a\0b" }, { ["X-A\r\nX-B"] = "b" },
-                           { ["X A"] = "b" }, { ["X-A:"] = "b" },
-                           { [""] = "b" } }) do
-         local ok, err = pcall(c.request, c, { url = "http://127.0.0.1:9/",
-                                              headers = h })
-         assert.is_false(ok)
-         assert.is_truthy(tostring(err):find("header", 1, true), err)
+      local function send(h)
+         c:request({ url = "http://127.0.0.1:9/", headers = h })
       end
+      local value = "request header X-A has a CR, LF or NUL in its value"
+      for _, v in ipairs({ "a\r\nX-B: b", "a\n", "a\0b" }) do
+         assert.has_error(function() send({ ["X-A"] = v }) end, value)
+      end
+      assert.has_error(function() send({ ["X-A\r\nX-B"] = "b" }) end,
+                       'request header name "X-A\\13\\\nX-B" is not a'
+                          .. " valid name")
+      assert.has_error(function() send({ ["X A"] = "b" }) end,
+                       'request header name "X A" is not a valid name')
+      assert.has_error(function() send({ ["X-A:"] = "b" }) end,
+                       'request header name "X-A:" is not a valid name')
+      assert.has_error(function() send({ [""] = "b" }) end,
+                       'request header name "" is not a valid name')
+   end)
+
+   it("refuses a body that is not a string", function()
+      local c = http.new({ provider = "test" })
+      assert.has_error(function()
+            c:request({ url = "http://127.0.0.1:9/", body = 42 })
+      end, "request body must be a string")
    end)
 
    describe("delay", function()

@@ -14,7 +14,9 @@
 -- It knows the requests the backend needs: Put Blob, Get Blob (also
 -- with `x-ms-range`), Get Blob Properties, Delete Blob (also with
 -- `If-Match`), List Blobs (with metadata, delimiter and pages), Copy
--- Blob, Put Block and Put Block List (also with `If-None-Match: *`).
+-- Blob, Put Block and Put Block List (`Latest` only, also with
+-- `If-None-Match: *`). It decodes URLs and builds its SAS itself, not
+-- with `lcloud.core.util`; in a query, `+` is a blank.
 -- The blob endpoint is `https://<account>.blob.core.windows.net` or,
 -- in path style as with emulators, any other host with the account
 -- as the first part of the path. Every answer carries `Date`,
@@ -55,11 +57,33 @@ M.SCOPE = "https://storage.azure.com/.default"
 ----------------------------------------------------------------------
 -- URLs
 
+-- The fake codes URLs itself, not with lcloud.core.util, so that a
+-- fault that encoding and decoding share cannot hide here.
+
+-- decode %XX of a path
+local function decode(s)
+   return (s:gsub("%%(%x%x)", function(h)
+                     return string.char(tonumber(h, 16))
+   end))
+end
+
+-- decode a value of a query or a form, where "+" is a blank
+local function decodeForm(s)
+   return decode(s:gsub("%+", " "))
+end
+
+-- encode everything but the unreserved characters
+local function encode(s)
+   return (tostring(s):gsub("[^A-Za-z0-9%-%._~]", function(c)
+                               return string.format("%%%02X", c:byte())
+   end))
+end
+
 local function parseQuery(qs)
    local q = {}
    for part in (qs or ""):gmatch("[^&]+") do
       local k, v = part:match("^([^=]*)=?(.*)$")
-      q[util.uriDecode(k)] = util.uriDecode(v)
+      q[decodeForm(k)] = decodeForm(v)
    end
    return q
 end
@@ -69,7 +93,7 @@ end
 -- @treturn string scheme
 -- @treturn string host, with the port
 -- @treturn string path, encoded as sent
--- @treturn tab the query, decoded
+-- @treturn tab the query, decoded (`+` is a blank)
 -- @treturn string the query string as sent
 function M.splitUrl(url)
    local scheme, host, path, qs =
@@ -160,7 +184,11 @@ function M.containerSas(account, key, container, perm, seconds)
                se = util.isoDate(os.time() + seconds) }
    q.sig = M.serviceSasSig(key, q,
                            "/blob/" .. account .. "/" .. container)
-   return util.queryString(q)
+   local parts = {}
+   for _, k in ipairs({ "se", "sig", "sp", "sr", "sv" }) do
+      parts[#parts + 1] = k .. "=" .. encode(q[k])
+   end
+   return table.concat(parts, "&")
 end
 
 ----------------------------------------------------------------------
@@ -174,7 +202,7 @@ Fake.__index = Fake
 -- `containers` (list of names), `tenantId`, `clientId` and
 -- `clientSecret` (a service principal that may get tokens),
 -- `tokenLifetime` (seconds, default 3599), `hns` (a hierarchical
--- namespace), `pageSize` (default 5000)
+-- namespace)
 -- @return the fake
 function M.new(cfg)
    local f = setmetatable({}, Fake)
@@ -185,7 +213,6 @@ function M.new(cfg)
    f.clientSecret = cfg.clientSecret
    f.tokenLifetime = cfg.tokenLifetime or 3599
    f.hns = cfg.hns
-   f.pageSize = cfg.pageSize or 5000
    f.containers = {}
    for _, c in ipairs(cfg.containers or {}) do
       f.containers[c] = { blobs = {}, blocks = {} }
@@ -305,8 +332,8 @@ local function locate(host, path)
    end
    local container, key = (rest or ""):match("^/([^/]+)/?(.*)$")
    if key == "" then key = nil end
-   return account, container and util.uriDecode(container),
-      key and util.uriDecode(key)
+   return account, container and decode(container),
+      key and decode(key)
 end
 
 -- check a token request and issue a token
@@ -316,7 +343,7 @@ function Fake:token(r)
       return self:json(404, { error = "invalid_request",
                               error_description = "not a token request" })
    end
-   if util.uriDecode(tenant) ~= self.tenantId then
+   if decode(tenant) ~= self.tenantId then
       return self:json(400, { error = "invalid_request",
                               error_description = "AADSTS90002: Tenant '"
                                  .. tenant .. "' not found." })
@@ -382,9 +409,7 @@ function Fake:checkSas(r, perm)
                   .. "\nSignature did not match." }
    end
    local expiry = util.parseIsoDate(q.se)
-   local start = q.st and util.parseIsoDate(q.st)
-   if not expiry or self:now() > expiry
-      or (start and self:now() < start) then
+   if not expiry or self:now() > expiry then
       return { 403, "AuthenticationFailed", AUTH_FAILED
                   .. "\nSigned expiry time [" .. q.se .. "] must be"
                   .. " after the current time ["
@@ -612,11 +637,8 @@ function Fake:putBlockList(r, c)
    local blocks, parts = {}, {}
    for _, kid in ipairs(list.kids) do
       local id, data = kid.text
-      if kid.name == "Uncommitted" then
-         data = pending.ids[id]
-      elseif kid.name == "Committed" then
-         data = committed[id]
-      elseif kid.name == "Latest" then
+      -- the backend sends Latest only
+      if kid.name == "Latest" then
          data = pending.ids[id] or committed[id]
       else
          return self:error(400, "InvalidXmlNodeValue", "The value for one"
@@ -762,7 +784,7 @@ function Fake:list(r, c)
    local q = r.query
    local prefix = q.prefix or ""
    local delim = q.delimiter ~= "" and q.delimiter or nil
-   local max = tonumber(q.maxresults or self.pageSize)
+   local max = tonumber(q.maxresults or 5000)
    if not max or max < 1 then
       return self:error(400, "OutOfRangeQueryParameterValue", "One of the"
                            .. " query parameters specified in the request"
@@ -883,20 +905,8 @@ function Fake:route(r)
    local m, q = r.method, r.query
    if not r.container then return self:unsupported(r) end
    local c = self.containers[r.container]
+   -- the backend creates no containers: only List Blobs
    if q.restype == "container" and not r.key then
-      if m == "PUT" and not q.comp then
-         if r.auth == "sas" then
-            return self:error(403, "AuthorizationResourceTypeMismatch",
-                              NOT_PERMITTED)
-         end
-         if c then
-            return self:error(409, "ContainerAlreadyExists", "The"
-                                 .. " specified container already"
-                                 .. " exists.")
-         end
-         self.containers[r.container] = { blobs = {}, blocks = {} }
-         return self:ok(201, {})
-      end
       if m ~= "GET" or q.comp ~= "list" then return self:unsupported(r) end
    elseif not r.key then
       return self:unsupported(r)

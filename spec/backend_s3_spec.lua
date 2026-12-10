@@ -29,13 +29,11 @@ local TOKEN = "FQoGZXIvYXdzEXAMPLE/session+token=="
 local REGION = "eu-central-1"
 local BUCKET = "lcloud-test"
 
--- The backend module and an object of it, with `httpModule` in place
--- of lcloud.core.http while the module loads and `new` runs.
+-- An object of the backend, or `nil, msg, info`, then the module,
+-- with `httpModule` in place of lcloud.core.http while the module
+-- loads and `new` runs.
 local function load(httpModule, cfg, opts)
-   return withHttp(httpModule, function()
-         local s3 = require("lcloud.backend.s3")
-         return (s3.new(cfg, opts or {})), s3
-   end)
+   return withHttp.backend("lcloud.backend.s3", httpModule, cfg, opts)
 end
 
 local function newFake(extra)
@@ -178,7 +176,7 @@ describe("s3 specifics", function()
       it("says Auth without credentials in the environment", function()
          stub(util, "var", function() return nil end)
          local ok, eb, msg, info = pcall(function()
-               local s3 = (select(2, load(fake.http, awsCfg())))
+               local s3 = (select(4, load(fake.http, awsCfg())))
                return s3.new(nil, {})
          end)
          util.var:revert()
@@ -1108,10 +1106,9 @@ describe("s3 specifics", function()
       end)
 
       it("refuses an unknown field of cfg", function()
-         local ok, err = pcall(load, fake.http,
-                               awsCfg({ regoin = "eu-west-1" }))
-         assert.is_false(ok)
-         assert.is_truthy(tostring(err):find("cfg.regoin", 1, true), err)
+         assert.has_error(function()
+               load(fake.http, awsCfg({ regoin = "eu-west-1" }))
+         end, "s3: unknown field cfg.regoin")
          -- the fields of the environment stay valid
          assert.is_table(load(fake.http, awsCfg({
                                  sessionToken = TOKEN, urlStyle = "path",

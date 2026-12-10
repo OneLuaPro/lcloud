@@ -25,18 +25,15 @@ local util = require("lcloud.core.util")
 local withHttp = require("spec.support.withhttp")
 
 local KEY_ID = "GOOG1ELCLOUDTESTACCESSID0123456789"
--- with "/" and "+", which must survive signing and masking
+-- with "/" and "+", which must survive signing
 local SECRET = "lcloud/gcs+Secret/0123456789abcdefghijKL"
 local BUCKET = "lcloud-test"
 
--- The backend module and an object of it, with `httpModule` in place
--- of lcloud.core.http while gcs.lua and s3.lua load and `new` runs.
+-- An object of the backend, or `nil, msg, info`, then the module,
+-- with `httpModule` in place of lcloud.core.http while gcs.lua and
+-- s3.lua load and `new` runs.
 local function load(httpModule, cfg, opts)
-   return withHttp(httpModule, function()
-         local gcs = require("lcloud.backend.gcs")
-         local b, msg, info = gcs.new(cfg, opts or {})
-         return b, msg, info, gcs
-   end)
+   return withHttp.backend("lcloud.backend.gcs", httpModule, cfg, opts)
 end
 
 local function newFake()
