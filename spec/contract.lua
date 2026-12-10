@@ -3,7 +3,7 @@
 -- A backend's spec runs it with its own settings:
 --
 --     require("spec.contract")({
---        name = "s3 against moto",
+--        name = "s3 against the fake S3",
 --        provider = "s3",
 --        new = function() return require("lcloud.backend.s3").new(cfg) end,
 --        bucket = "lcloud-test",

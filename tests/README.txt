@@ -51,10 +51,6 @@ Google Cloud Storage
 Switches of the tests
   LCLOUD_TEST_LIVE        1: busted runs the contract against the
                           accounts above
-  LCLOUD_TEST_AZURITE     blob endpoint of Azurite (default
-                          http://127.0.0.1:10000/devstoreaccount1);
-                          0 skips Azurite
-  LCLOUD_TEST_MOTO        URL of moto, e.g. http://127.0.0.1:5000
   LCLOUD_TEST_PROXY       a proxy URL for the scenario proxy of
                           tests/live/s3.lua and gcs.lua
   CURL_CA_INFO            the CA bundle, where curl does not find one
@@ -113,7 +109,6 @@ The contract against the real accounts as well (Windows; on Linux
 prefix the command with LCLOUD_TEST_LIVE=1 instead):
 
   set LCLOUD_TEST_LIVE=1
-  set LCLOUD_TEST_AZURITE=0
   busted
 
 The live scripts, one provider each, all scenarios or only some:

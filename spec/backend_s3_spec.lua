@@ -9,10 +9,6 @@
 --   * what is special to S3: URLs, signing, headers, metadata, the
 --     mapping of error codes, presigned URLs, masking of secrets
 --
--- Against moto, only with LCLOUD_TEST_MOTO set to its URL (e.g.
--- http://127.0.0.1:5000, started with `moto_server -p 5000`): the
--- contract in path style. moto does not check signatures.
---
 -- Against AWS, only with LCLOUD_TEST_LIVE=1: the contract against the
 -- bucket of AWS_TEST_S3_URL (or AWS_TEST_S3_BUCKET), with
 -- AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION and optionally
@@ -958,34 +954,6 @@ describe("s3 specifics", function()
 end)
 
 ----------------------------------------------------------------------
-
-local moto = util.var("LCLOUD_TEST_MOTO")
-if moto then
-   local http = require("lcloud.core.http")
-   local created
-   require("spec.contract")({
-      name = "s3 against moto at " .. moto,
-      provider = "s3",
-      bucket = BUCKET,
-      new = function()
-         if not created then
-            -- moto takes any signature, so the bucket needs none
-            local status = http.request({
-                  method = "PUT", url = moto:gsub("/$", "") .. "/" .. BUCKET })
-            assert(status == 200 or status == 409,
-                   "cannot create the bucket in moto: "
-                      .. tostring(status))
-            created = true
-         end
-         return (load(http, { keyId = "moto", secret = "moto",
-                              region = "us-east-1", endpoint = moto }))
-      end,
-   })
-else
-   describe("s3 against moto", function()
-      pending("set LCLOUD_TEST_MOTO, e.g. to http://127.0.0.1:5000")
-   end)
-end
 
 local live = util.var("LCLOUD_TEST_LIVE") == "1"
 local liveBucket = util.var("AWS_TEST_S3_BUCKET")

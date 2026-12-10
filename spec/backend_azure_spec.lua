@@ -1,40 +1,35 @@
 -- Tests of the Azure backend (lcloud.backend.azure).
 --
--- Two parts:
+-- Three parts:
 --
 -- * offline: the backend runs against a fake `lcloud.core.http` that
 --   records each request and answers with canned responses. It checks
 --   what goes over the wire (URLs, headers, Shared Key signatures, SAS,
 --   block lists, the token request of a service principal) and how the
 --   answers of Azure become results and failures. The signatures are
---   checked by an independent implementation in this file, which is
---   itself checked against vectors of azure-storage-blob.
--- * Azurite: `spec/contract.lua` against the Azurite emulator, once with
---   the account key and once with a SAS token, plus a few checks that
---   need a server that verifies signatures. Azurite is expected at
---   http://127.0.0.1:10000/devstoreaccount1, or at the blob endpoint in
---   LCLOUD_TEST_AZURITE; LCLOUD_TEST_AZURITE=0 skips this part. When
---   Azurite does not answer, the part is pending.
---
--- Start Azurite e.g. with
---
---     azurite-blob --location <dir> --blobHost 127.0.0.1
---
--- The service principal cannot be tried against Azurite.
---
--- Against Azure, only with LCLOUD_TEST_LIVE=1: the contract against the
--- container AZURE_TEST_CONTAINER (default duckdbtest), with the account
--- key of AZURE_STORAGE_CONNECTION_STRING and with the service principal
--- of AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and
--- AZURE_STORAGE_ACCOUNT, each where it is set. Each run moves about
--- 4 MiB up and 2 MiB down and removes its objects below
--- lcloud_contract/<random>/. tests/live/azure.lua tests more cases.
+--   checked by the reference signer of spec/support/fakeAzure.lua,
+--   which is itself checked against vectors of azure-storage-blob.
+-- * the fake Azure of spec/support/fakeAzure.lua, which keeps blobs in
+--   memory and checks every signature, SAS and token: `spec/contract.lua`
+--   with the account key, with a SAS token (path style over http, as
+--   with emulators), with a service principal and with a hierarchical
+--   namespace, plus checks beyond the contract (presigned URLs, abort,
+--   tokens, real folders). It needs no server.
+-- * live: against Azure, only with LCLOUD_TEST_LIVE=1: the contract
+--   against the container AZURE_TEST_CONTAINER (default duckdbtest),
+--   with the account key of AZURE_STORAGE_CONNECTION_STRING and with
+--   the service principal of AZURE_TENANT_ID, AZURE_CLIENT_ID,
+--   AZURE_CLIENT_SECRET and AZURE_STORAGE_ACCOUNT, each where it is
+--   set. Each run moves about 4 MiB up and 2 MiB down and removes its
+--   objects below lcloud_contract/<random>/. tests/live/azure.lua tests
+--   more cases.
 
 local crypto = require("lcloud.core.crypto")
 local errors = require("lcloud.core.errors")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
 local realHttp = require("lcloud.core.http")
+local fakeAzure = require("spec.support.fakeAzure")
 
 local MODULE = "lcloud.backend.azure"
 
@@ -62,62 +57,12 @@ local function hdr(headers, name)
 end
 
 -- scheme, host, path and the decoded query of a URL
-local function splitUrl(url)
-   local scheme, host, path, qs = url:match("^(%a+)://([^/?]+)([^?]*)%??(.*)$")
-   local query = {}
-   for pair in qs:gmatch("[^&]+") do
-      local k, v = pair:match("^([^=]*)=?(.*)$")
-      query[util.uriDecode(k)] = util.uriDecode(v)
-   end
-   return scheme, host, path, query, qs
-end
-
-local STS_HEADERS = {
-   "content-encoding", "content-language", "content-length", "content-md5",
-   "content-type", "date", "if-modified-since", "if-match",
-   "if-none-match", "if-unmodified-since", "range",
-}
+local splitUrl = fakeAzure.splitUrl
 
 -- the Shared Key signature of a request, computed independently of the
 -- backend; `size` is the length of the body when no Content-Length
 -- header was given (curl sends it then)
-local function sharedKey(account, key, method, url, headers, size)
-   local _, _, path, query = splitUrl(url)
-   local lower = {}
-   for k, v in pairs(headers) do
-      if v ~= false then lower[k:lower()] = tostring(v) end
-   end
-   if not lower["content-length"] and size then
-      lower["content-length"] = tostring(size)
-   end
-   local lines = { method }
-   for _, name in ipairs(STS_HEADERS) do
-      local v = lower[name] or ""
-      if name == "content-length" and v == "0" then v = "" end
-      lines[#lines + 1] = v
-   end
-   local ms = {}
-   for k in pairs(lower) do
-      if k:sub(1, 5) == "x-ms-" then ms[#ms + 1] = k end
-   end
-   table.sort(ms)
-   local canon = {}
-   for _, k in ipairs(ms) do
-      canon[#canon + 1] = k .. ":" .. lower[k] .. "\n"
-   end
-   local resource = "/" .. account .. path
-   local qk = {}
-   for k in pairs(query) do qk[#qk + 1] = k:lower() end
-   table.sort(qk)
-   local lq = {}
-   for k, v in pairs(query) do lq[k:lower()] = v end
-   for _, k in ipairs(qk) do
-      resource = resource .. "\n" .. k .. ":" .. lq[k]
-   end
-   local toSign = table.concat(lines, "\n") .. "\n" .. table.concat(canon)
-      .. resource
-   return crypto.base64(crypto.hmac(crypto.unbase64(key), toSign))
-end
+local sharedKey = fakeAzure.sharedKey
 
 -- check the Authorization header of a recorded request
 local function assertSigned(rec, account, key)
@@ -133,23 +78,7 @@ local function assertSigned(rec, account, key)
 end
 
 -- the signature of a service SAS (versions 2020-12-06 and later)
-local function serviceSasSig(key, q, resource)
-   local toSign = table.concat({
-         q.sp or "", q.st or "", q.se or "", resource, q.si or "",
-         q.sip or "", q.spr or "", q.sv or "", q.sr or "", q.sst or "",
-         q.ses or "", q.rscc or "", q.rscd or "", q.rsce or "",
-         q.rscl or "", q.rsct or "" }, "\n")
-   return crypto.base64(crypto.hmac(crypto.unbase64(key), toSign))
-end
-
--- a service SAS for a container, as a query string
-local function containerSas(account, key, container, perm, seconds)
-   local q = { sp = perm, sv = "2021-12-02", sr = "c",
-               se = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + seconds) }
-   q.sig = serviceSasSig(key, q,
-                         "/blob/" .. account .. "/" .. container)
-   return util.queryString(q)
-end
+local serviceSasSig = fakeAzure.serviceSasSig
 
 local function errorXml(code, msg)
    return '<?xml version="1.0" encoding="utf-8"?><Error><Code>' .. code
@@ -1499,114 +1428,111 @@ describe("azure backend, offline", function()
 end)
 
 ----------------------------------------------------------------------
--- Azurite
+-- the fake Azure
 
-local AZURITE = util.var("LCLOUD_TEST_AZURITE")
-   or ("http://127.0.0.1:10000/" .. DEV_ACCOUNT)
 local CONTAINER = "lcloud-test"
+local TENANT, CLIENT, SECRET = "tenant-1", "client-1", "secret-1"
 
--- a signed request to Azurite without the backend: creates the
--- container, so that the tests do not depend on what they test
-local function azuriteRequest(method, path, query, headers)
-   local client = realHttp.new({ provider = "azure", timeout = 2,
-                                 retries = 0 })
-   headers = headers or {}
-   headers["x-ms-date"] = util.httpDate()
-   headers["x-ms-version"] = "2021-12-02"
-   local qs = util.queryString(query)
-   local url = AZURITE .. path .. (qs ~= "" and ("?" .. qs) or "")
-   headers.Authorization = "SharedKey " .. DEV_ACCOUNT .. ":"
-      .. sharedKey(DEV_ACCOUNT, DEV_KEY, method, url, headers, 0)
-   local status, h, body = client:request({ method = method, url = url,
-                                            headers = headers })
-   client:close()
-   return status, h, body
+-- a fake service with the account ACCOUNT and the container CONTAINER
+local function newService(extra)
+   local cfg = { account = ACCOUNT, key = KEY, containers = { CONTAINER },
+                 tenantId = TENANT, clientId = CLIENT,
+                 clientSecret = SECRET }
+   for k, v in pairs(extra or {}) do cfg[k] = v end
+   return fakeAzure.new(cfg)
 end
 
-local azuriteUp = false
-if available and AZURITE ~= "0" then
-   azuriteUp = azuriteRequest("PUT", "/" .. CONTAINER,
-                              { restype = "container" }) ~= nil
+-- a backend whose core.http is the fake service
+local function backendOf(service, cfg)
+   local saved = package.loaded["lcloud.core.http"]
+   package.loaded["lcloud.core.http"] = service.http
+   package.loaded[MODULE] = nil
+   local ok, b = pcall(function() return require(MODULE).new(cfg, {}) end)
+   package.loaded["lcloud.core.http"] = saved
+   package.loaded[MODULE] = nil
+   if not ok then error(b, 0) end
+   return b
 end
 
-describe("azure backend against Azurite", function()
+local SP = { tenantId = TENANT, clientId = CLIENT, clientSecret = SECRET,
+             accountName = ACCOUNT }
+
+-- path style over http, as with emulators
+local SAS_CS = "BlobEndpoint=http://127.0.0.1:10000/" .. ACCOUNT
+   .. ";SharedAccessSignature="
+   .. fakeAzure.containerSas(ACCOUNT, KEY, CONTAINER, "racwdl", 86400)
+
+describe("azure backend against the fake Azure", function()
    if not available then
       pending(MODULE .. " is not there yet")
       return
    end
-   if AZURITE == "0" then
-      pending("Azurite skipped (LCLOUD_TEST_AZURITE=0)")
-      return
+
+   -- presigned URLs are fetched below, through the fake
+   for _, run in ipairs({
+         { "with Shared Key", { connectionString = CS } },
+         { "with a SAS token, path style", { connectionString = SAS_CS } },
+         { "with a service principal", SP },
+         { "with Shared Key and a hierarchical namespace",
+           { connectionString = CS }, { hns = true } },
+   }) do
+      local service = newService(run[3])
+      require("spec.contract")({
+         name = "azure " .. run[1] .. " against the fake",
+         provider = "azure",
+         bucket = CONTAINER,
+         fetch = false,
+         new = function() return backendOf(service, run[2]) end,
+      })
    end
-   if not azuriteUp then
-      pending("Azurite does not answer at " .. AZURITE
-                 .. " (LCLOUD_TEST_AZURITE)")
-      return
-   end
 
-   local azure = require(MODULE)
-   local cs = "DefaultEndpointsProtocol=http;AccountName=" .. DEV_ACCOUNT
-      .. ";AccountKey=" .. DEV_KEY .. ";BlobEndpoint=" .. AZURITE .. ";"
+   describe("beyond the contract", function()
+      local service, b, prefix
 
-   require("spec.contract")({
-      name = "azure with Shared Key against Azurite",
-      provider = "azure",
-      bucket = CONTAINER,
-      new = function() return azure.new({ connectionString = cs }, {}) end,
-   })
-
-   require("spec.contract")({
-      name = "azure with a SAS token against Azurite",
-      provider = "azure",
-      bucket = CONTAINER,
-      new = function()
-         return azure.new({
-               connectionString = "BlobEndpoint=" .. AZURITE
-                  .. ";SharedAccessSignature="
-                  .. containerSas(DEV_ACCOUNT, DEV_KEY, CONTAINER,
-                                  "racwdl", 3600) }, {})
-      end,
-   })
-
-   describe("Azurite only", function()
-      local b, prefix
-      setup(function()
-         b = azure.new({ connectionString = cs }, {})
+      before_each(function()
+         service = newService()
+         b = backendOf(service, { connectionString = CS })
          prefix = "lcloud_azure/" .. crypto.hex(crypto.random(6)) .. "/"
-      end)
-      teardown(function()
-         local r = b:list(CONTAINER, prefix, {})
-         for _, item in ipairs(r and r.items or {}) do
-            b:delete(CONTAINER, item.key)
-         end
       end)
 
       it("reports a wrong key as Auth", function()
-         local bad = azure.new({ connectionString = cs:gsub(
-                                    "AccountKey=[^;]+",
-                                    "AccountKey="
-                                       .. crypto.base64(("x"):rep(64))) },
-                               {})
+         local bad = backendOf(service, {
+               connectionString = CS:gsub(
+                  "AccountKey=[^;]+",
+                  "AccountKey=" .. crypto.base64(("x"):rep(64))) })
          local r, msg, info = bad:head(CONTAINER, prefix .. "x")
-         assert.is_nil(r)
-         assert.are.equal("azure", info.provider)
-         assert.are.equal(403, info.status, msg)
-         assert.truthy(info.kind == "Auth" or info.kind == "AccessDenied",
-                       info.kind)
+         assertFailure("Auth", r, msg, info)
+         assert.are.equal(403, info.status)
+         assert.are.equal("AuthenticationFailed", info.code)
       end)
 
       it("reports a missing container as NotFound", function()
-         local r, msg, info = b:list("lcloud-missing-"
-                                        .. crypto.hex(crypto.random(4)),
-                                     "", {})
+         local r, msg, info = b:list("lcloud-missing", "", {})
          assertFailure("NotFound", r, msg, info)
          assert.are.equal("ContainerNotFound", info.code)
+      end)
+
+      it("reads through a presigned GET URL, but cannot write", function()
+         assert(b:put(CONTAINER, prefix .. "p.txt", "presigned", {}))
+         local url = assert(b:presign(CONTAINER, prefix .. "p.txt",
+                                      { expires = 600 }))
+         local status, _, body = service.http.request({ url = url })
+         assert.are.equal(200, status)
+         assert.are.equal("presigned", body)
+         local h
+         status, h = service.http.request({
+               method = "PUT", url = url, body = "changed",
+               headers = { ["x-ms-blob-type"] = "BlockBlob" } })
+         assert.are.equal(403, status)
+         assert.are.equal("AuthorizationPermissionMismatch",
+                          h["x-ms-error-code"])
+         assert.are.equal("presigned", b:get(CONTAINER, prefix .. "p.txt"))
       end)
 
       it("uploads through a presigned PUT URL", function()
          local url = assert(b:presign(CONTAINER, prefix .. "up.txt",
                                       { expires = 600, method = "PUT" }))
-         local status = realHttp.request({
+         local status = service.http.request({
                method = "PUT", url = url, body = "via url",
                headers = { ["x-ms-blob-type"] = "BlockBlob" } })
          assert.are.equal(201, status)
@@ -1616,9 +1542,19 @@ describe("azure backend against Azurite", function()
       it("refuses an expired presigned URL", function()
          assert(b:put(CONTAINER, prefix .. "old.txt", "x", {}))
          local url = assert(b:presign(CONTAINER, prefix .. "old.txt",
-                                      { expires = 1, method = "GET" }))
-         util.sleep(2.5)
-         local status = realHttp.request({ url = url })
+                                      { expires = 60 }))
+         service.skew = 120
+         local status, h = service.http.request({ url = url })
+         assert.are.equal(403, status)
+         assert.are.equal("AuthenticationFailed", h["x-ms-error-code"])
+      end)
+
+      it("refuses a presigned URL for another blob", function()
+         assert(b:put(CONTAINER, prefix .. "b.txt", "other", {}))
+         local url = assert(b:presign(CONTAINER, prefix .. "a.txt",
+                                      { expires = 600 }))
+         local status = service.http.request({
+               url = url:gsub("/a%.txt%?", "/b.txt?") })
          assert.are.equal(403, status)
       end)
 
@@ -1628,6 +1564,135 @@ describe("azure backend against Azurite", function()
          assert.are.equal("name", b:get(CONTAINER, key))
          local r = assert(b:list(CONTAINER, prefix .. "dir/", {}))
          assert.are.equal(key, r.items[1].key)
+         assert.is_true(b:copy(CONTAINER, key, CONTAINER, key .. "2"))
+         assert.are.equal("name", b:get(CONTAINER, key .. "2"))
+      end)
+
+      it("keeps no uncommitted blocks after an abort", function()
+         local key = prefix .. "abort.bin"
+         local h = assert(b:mpCreate(CONTAINER, key, {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("block")))
+         assert.are.equal(1, service:uncommitted(CONTAINER, key))
+         assert.is_true(b:mpAbort(h))
+         assert.are.equal(0, service:uncommitted(CONTAINER, key))
+         assertFailure("NotFound", b:head(CONTAINER, key))
+      end)
+
+      it("leaves an existing blob alone on an abort", function()
+         local key = prefix .. "keep.bin"
+         assert(b:put(CONTAINER, key, "old", {}))
+         local h = assert(b:mpCreate(CONTAINER, key, {}))
+         assert.is_true(b:mpPart(h, 1, stream.stringSource("new")))
+         assert.is_true(b:mpAbort(h))
+         assert.are.equal("old", b:get(CONTAINER, key))
+      end)
+
+      it("leaves a blob alone that another writer puts during an abort",
+         function()
+            local key = prefix .. "race.bin"
+            local h = assert(b:mpCreate(CONTAINER, key, {}))
+            assert.is_true(b:mpPart(h, 1, stream.stringSource("block")))
+            -- the HEAD of the abort finds no blob
+            service:inject(function(_, r)
+                  assert.are.equal("HEAD", r.method)
+                  return service:route(r)
+            end)
+            -- right before the commit of the empty block list, another
+            -- writer puts the blob; If-None-Match: * must keep it
+            service:inject(function(_, r)
+                  assert.are.equal("blocklist", r.query.comp)
+                  assert(b:put(CONTAINER, key, "foreign", {}))
+                  return service:route(r)
+            end)
+            assert.is_true(b:mpAbort(h))
+            assert.are.equal("foreign", b:get(CONTAINER, key))
+      end)
+
+      it("keeps type and metadata of a multipart upload", function()
+         local key = prefix .. "mp.bin"
+         local h = assert(b:mpCreate(CONTAINER, key, {
+                                        contentType = "application/x-test",
+                                        metadata = { purpose = "mp" } }))
+         -- more than 9 blocks: the block ids keep their length
+         local parts = {}
+         for n = 1, 12 do
+            parts[n] = string.rep(string.char(64 + n), n)
+            assert.is_true(b:mpPart(h, n, stream.stringSource(parts[n])))
+         end
+         assert(b:mpComplete(h))
+         assert.are.equal(table.concat(parts), b:get(CONTAINER, key))
+         local st = assert(b:head(CONTAINER, key))
+         assert.are.equal("application/x-test", st.contentType)
+         assert.are.equal("mp", st.metadata.purpose)
+      end)
+
+      it("asks for one token for many requests", function()
+         local sp = backendOf(service, SP)
+         assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
+         assert.are.equal("token", sp:get(CONTAINER, prefix .. "t.txt"))
+         assert(sp:head(CONTAINER, prefix .. "t.txt"))
+         assert.are.equal(1, service.tokenRequests)
+         assert.truthy(service:last().headers.authorization
+                          :match("^Bearer fake%-token%-"))
+      end)
+
+      it("reports a wrong client secret as Auth", function()
+         local cfg = util.copy(SP)
+         cfg.clientSecret = "wrong"
+         local r, msg, info = backendOf(service, cfg):head(CONTAINER, "x")
+         assertFailure("Auth", r, msg, info)
+         assert.are.equal(401, info.status)
+         assert.are.equal("invalid_client", info.code)
+      end)
+
+      it("renews a token close to its expiry", function()
+         -- shorter than the margin of the backend: renewed each time
+         service = newService({ tokenLifetime = 200 })
+         local sp = backendOf(service, SP)
+         assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
+         assert(sp:head(CONTAINER, prefix .. "t.txt"))
+         assert.are.equal(2, service.tokenRequests)
+      end)
+   end)
+
+   describe("with a hierarchical namespace", function()
+      local service, b
+
+      before_each(function()
+         service = newService({ hns = true })
+         b = backendOf(service, { connectionString = CS })
+      end)
+
+      it("leaves real folders out of a listing", function()
+         assert(b:put(CONTAINER, "t/a/b.txt", "x", {}))
+         local blobs = service.containers[CONTAINER].blobs
+         assert.is_true(blobs["t"].folder)
+         assert.is_true(blobs["t/a"].folder)
+         local r = assert(b:list(CONTAINER, "t/", {}))
+         assert.are.equal(1, #r.items)
+         assert.are.equal("t/a/b.txt", r.items[1].key)
+         assert.is_true(assert(b:head(CONTAINER, "t/a")).directory)
+      end)
+
+      it("refuses to delete a folder with entries", function()
+         assert(b:put(CONTAINER, "t/a/b.txt", "x", {}))
+         local r, msg, info = b:delete(CONTAINER, "t/a")
+         assertFailure("Conflict", r, msg, info)
+         assert.are.equal("DirectoryIsNotEmpty", info.code)
+      end)
+
+      it("deletes a tree with its folders", function()
+         for _, n in ipairs({ "t/a/b.txt", "t/a/c/d.txt", "t/e.txt" }) do
+            assert(b:put(CONTAINER, n, "x", {}))
+         end
+         assert(b:put(CONTAINER, "u/f.txt", "x", {}))
+         assert.is_true(b:deleteTree(CONTAINER, "t/"))
+         local left = {}
+         for name in pairs(service.containers[CONTAINER].blobs) do
+            left[#left + 1] = name
+         end
+         table.sort(left)
+         assert.are.same({ "u", "u/f.txt" }, left)
       end)
    end)
 end)

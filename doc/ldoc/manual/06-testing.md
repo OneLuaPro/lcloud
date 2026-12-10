@@ -16,20 +16,12 @@ needs luv.
 
 ## Live tests
 
-Emulators and real accounts are used only when variables ask for
-them. Credentials come from the environment only, under the names that
-`fs:auth` reads (see @{02-credentials.md|Credentials}) and the
-following ones:
+Real accounts are used only when variables ask for them. Credentials
+come from the environment only, under the names that `fs:auth` reads
+(see @{02-credentials.md|Credentials}) and the following ones:
 
 <table>
 <tr><th>Variable</th><th>Used for</th></tr>
-<tr><td><code>LCLOUD_TEST_MOTO</code></td>
-<td>URL of moto, e.g. <code>http://127.0.0.1:5000</code>: the contract
-of S3 against moto</td></tr>
-<tr><td><code>LCLOUD_TEST_AZURITE</code></td>
-<td>blob endpoint of Azurite (default
-<code>http://127.0.0.1:10000/devstoreaccount1</code>);
-<code>0</code> skips Azurite</td></tr>
 <tr><td><code>LCLOUD_TEST_LIVE</code></td>
 <td><code>1</code>: the contract against the real accounts</td></tr>
 <tr><td><code>AWS_TEST_S3_URL</code></td>

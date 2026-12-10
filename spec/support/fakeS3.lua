@@ -2,7 +2,7 @@
 --
 -- It stands in for `lcloud.core.http`: `fake.http` is a module with
 -- `new(opts)`, whose clients send every request to the fake instead of
--- the network. Unlike moto, the fake checks each SigV4 signature (in
+-- the network. The fake checks each SigV4 signature (in
 -- headers and in presigned URLs) with its own reference signer, the
 -- payload hash and the session token, so a backend that signs wrongly
 -- fails here.
