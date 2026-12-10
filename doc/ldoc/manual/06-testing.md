@@ -11,8 +11,10 @@ luacheck lua spec tests doc/ldoc/examples
 
 Without further variables, `busted` runs offline only: the backends
 talk to fakes of the providers behind `core.http`, and the core tests
-start a small local HTTP server with the same Lua interpreter, which
-needs luv.
+start a small local HTTP server (`spec/support/server.lua`), which
+needs luv. It runs in the Lua interpreter that runs busted; under a
+launcher such as `busted.exe` of OneLuaPro, in `lua.exe` next to it.
+`LCLOUD_TEST_LUA` names another interpreter.
 
 ## Live tests
 

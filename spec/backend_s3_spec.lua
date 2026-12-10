@@ -125,7 +125,7 @@ do
       name = "s3 against the fake, virtual-hosted",
       provider = "s3",
       bucket = BUCKET,
-      fetch = false,
+      fetch = fake.http,
       new = function() return (load(fake.http, awsCfg())) end,
    })
 end
@@ -136,7 +136,7 @@ do
       name = "s3 against the fake, path style with a session token",
       provider = "s3",
       bucket = BUCKET,
-      fetch = false,
+      fetch = fake.http,
       new = function()
          return (load(fake.http, awsCfg({
                          endpoint = "http://127.0.0.1:9000",
@@ -458,6 +458,8 @@ describe("s3 specifics", function()
       }
       for _, c in ipairs(cases) do
          it(c[2] .. " is " .. c[3], function()
+            -- one attempt: the mapping, not the repeats
+            b.http.retries = 0
             fake:inject(function()
                   return fake:error(c[1], c[2], "message of " .. c[2])
             end)
@@ -594,6 +596,7 @@ describe("s3 specifics", function()
       end)
 
       it("passes failures of the transport on, masked", function()
+         b.http.retries = 0               -- one attempt
          fake:inject(function()
                return errors.fail("connect failed: " .. SECRET,
                                   { provider = "s3", kind = "Transport",
@@ -873,7 +876,8 @@ describe("s3 specifics", function()
       end)
 
       it("refuses a prefix without a trailing slash", function()
-         assert.has_error(function() b:deleteTree(BUCKET, "t") end)
+         assert.has_error(function() b:deleteTree(BUCKET, "t") end,
+                          "s3: deleteTree needs a prefix ending in '/'")
       end)
    end)
 
@@ -916,12 +920,67 @@ describe("s3 specifics", function()
       end)
    end)
 
+   describe("repeats through core.http", function()
+      -- the clients of the fake are real ones (spec/support/fakeclient)
+
+      it("repeats a GET after 503 and gets the object", function()
+         assert(b:put(BUCKET, "r.txt", "again", {}))
+         local before = #fake.requests
+         fake:inject(function() return fake:error(503, "SlowDown", "slow") end)
+         assert.are.equal("again", b:get(BUCKET, "r.txt"))
+         assert.are.equal(before + 2, #fake.requests)
+      end)
+
+      it("repeats a put from a source that can go back", function()
+         local before = #fake.requests
+         fake:inject(function()
+               return fake:error(500, "InternalError", "oops")
+         end)
+         assert(b:put(BUCKET, "s.txt", stream.stringSource("src"), {}))
+         assert.are.equal(before + 2, #fake.requests)
+         assert.are.equal("src", b:get(BUCKET, "s.txt"))
+      end)
+
+      it("does not repeat the start of a multipart upload", function()
+         local before = #fake.requests
+         fake:inject(function() return fake:error(503, "SlowDown", "slow") end)
+         failure("Throttled", b:mpCreate(BUCKET, "m.bin", {}))
+         assert.are.equal(before + 1, #fake.requests)
+         assert.is_nil(next(fake.buckets[BUCKET].uploads))
+      end)
+
+      it("gives up after the retries of the client", function()
+         local before = #fake.requests
+         for _ = 1, 4 do
+            fake:inject(function()
+                  return fake:error(500, "InternalError", "oops")
+            end)
+         end
+         failure("Server", b:get(BUCKET, "x.txt"))
+         assert.are.equal(before + b.http.retries + 1, #fake.requests)
+      end)
+
+      it("refuses a header that would break the request", function()
+         -- the check of core.http, below the API
+         assert.has_error(function()
+               b:put(BUCKET, "h.txt", "x",
+                     { contentType = "text/plain\r\nX-Evil: 1" })
+         end, "request header Content-Type has a CR, LF or NUL in its"
+            .. " value")
+      end)
+   end)
+
    describe("misuse", function()
       it("raises errors for wrong arguments", function()
-         assert.has_error(function() b:head(nil, "k") end)
-         assert.has_error(function() b:head(BUCKET, nil) end)
-         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end)
-         assert.has_error(function() b:get(BUCKET, {}, {}) end)
+         assert.has_error(function() b:head(nil, "k") end,
+                          "s3: bucket must be a non-empty string")
+         assert.has_error(function() b:head(BUCKET, nil) end,
+                          "s3: key must be a non-empty string")
+         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end,
+                          "s3: source must be a string or have read()"
+                             .. " and size")
+         assert.has_error(function() b:get(BUCKET, {}, {}) end,
+                          "s3: key must be a non-empty string")
       end)
 
       it("refuses a bucket name that would change the host", function()
@@ -933,7 +992,10 @@ describe("s3 specifics", function()
             assert.is_false(ok)
             assert.is_truthy(tostring(err):find("bucket name", 1, true),
                              err)
-            assert.has_error(function() b:presign(bucket, "k", {}) end)
+            assert.has_error(function() b:presign(bucket, "k", {}) end,
+                             "s3: bucket name '" .. bucket .. "' has a"
+                                .. " character other than A-Z, a-z, 0-9,"
+                                .. " '.', '_' or '-'")
          end
          assert.are.equal(n, #fake.requests)
          -- GCS allows "_", S3 allows upper case in old buckets

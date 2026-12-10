@@ -14,8 +14,9 @@ describe("core.errors", function()
    it("refuses unknown kinds and a missing provider", function()
       assert.has_error(function()
             errors.info({ provider = "s3", kind = "Oops" })
-      end)
-      assert.has_error(function() errors.info({ kind = "NotFound" }) end)
+      end, "unknown error kind 'Oops'")
+      assert.has_error(function() errors.info({ kind = "NotFound" }) end,
+                       "error info needs a provider")
    end)
 
    it("returns failures", function()

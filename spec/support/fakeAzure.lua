@@ -202,21 +202,9 @@ function M.new(cfg)
    -- seconds added to the clock of the fake, to test expiry
    f.skew = 0
 
-   -- the stand-in for lcloud.core.http
-   f.http = {
-      defaults = { timeout = 60, retries = 3 },
-      new = function(opts)
-         local c = { opts = opts or {}, fake = f }
-         c.retries = c.opts.retries or f.http.defaults.retries
-         c.sleep = function() end
-         function c.delay() return 0 end
-         f.clients[#f.clients + 1] = c
-         function c.request(self, req) return f:handle(req, self.opts) end
-         function c.close() end
-         return c
-      end,
-   }
-   f.http.request = function(req) return f:handle(req, {}) end
+   -- the stand-in for lcloud.core.http: real clients, whose single
+   -- attempts go to handle
+   f.http = require("spec.support.fakeclient")(f)
    return f
 end
 

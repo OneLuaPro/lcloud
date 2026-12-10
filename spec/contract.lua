@@ -17,9 +17,13 @@
 --
 -- Settings: `name`, `provider` (expected `info.provider`), `new`
 -- (returns the backend object), `bucket`, `prefix` (default
--- `lcloud_contract/<random>/`), `fetch` (false: do not fetch presigned
--- URLs over HTTP), `skip` (set of scenario names to skip:
--- `presign`, `multipart`, `copy`).
+-- `lcloud_contract/<random>/`), `fetch` (how presigned URLs are
+-- fetched: a module with `request(req)` like `lcloud.core.http`, which
+-- is the default, e.g. the `http` of a fake; false: not at all),
+-- `skip` (set of scenario names to skip: `presign`, `multipart`,
+-- `copy`), `missingBucket` (the kind of failure for a bucket that does
+-- not exist, default `NotFound`; e.g. `Auth` for a SAS token of one
+-- container).
 -- @module spec.contract
 
 local busted = require("busted")
@@ -109,9 +113,10 @@ return function(cfg)
       end)
 
       it("puts a string and reads its attributes", function()
+         -- metadata names come back in lower case
          local r = assert(b:put(bucket, k("a.txt"), "hello", {
                                    contentType = "text/plain",
-                                   metadata = { purpose = "contract" } }))
+                                   metadata = { Purpose = "contract" } }))
          assertEtag(r.etag)
          local st = assert(b:head(bucket, k("a.txt")))
          assert.are.equal(5, st.size)
@@ -119,7 +124,14 @@ return function(cfg)
          assertEtag(st.etag)
          assert.are.equal("text/plain", st.contentType)
          assert.is_table(st.metadata)
-         assert.are.equal("contract", st.metadata.purpose)
+         assert.are.same({ purpose = "contract" }, st.metadata)
+      end)
+
+      it("overwrites an object", function()
+         assert(b:put(bucket, k("o.txt"), "first", {}))
+         assert(b:put(bucket, k("o.txt"), "second!", {}))
+         assert.are.equal("second!", b:get(bucket, k("o.txt")))
+         assert.are.equal(7, assert(b:head(bucket, k("o.txt"))).size)
       end)
 
       it("gets an object as a string, a range and into a sink", function()
@@ -132,6 +144,27 @@ return function(cfg)
          local sink, result = stream.collector()
          assert.is_true(b:get(bucket, k("g.txt"), { sink = sink }))
          assert.are.equal("hello", result())
+      end)
+
+      it("reports progress of a get, up to the size", function()
+         local data = string.rep("0123456789", 1000)
+         assert(b:put(bucket, k("pg.bin"), data, {}))
+         local last
+         local sink, result = stream.collector()
+         assert.is_true(b:get(bucket, k("pg.bin"), {
+                                 sink = sink,
+                                 progress = function(done, total)
+                                    last = { done, total }
+                                 end }))
+         assert.are.equal(data, result())
+         assert.is_table(last, "progress never called")
+         assert.are.same({ #data, #data }, last)
+      end)
+
+      it("fails a range beyond the end as Invalid", function()
+         assert(b:put(bucket, k("r.txt"), "hello", {}))
+         assertFailure(provider, "Invalid",
+                       b:get(bucket, k("r.txt"), { range = { 10, 20 } }))
       end)
 
       it("puts from a source", function()
@@ -147,6 +180,14 @@ return function(cfg)
                        b:get(bucket, k("missing"), {
                                 sink = function() wrote = true end }))
          assert.is_false(wrote, "an error document must not reach the sink")
+      end)
+
+      it("reports a missing bucket", function()
+         -- a random name, which nobody has
+         local none = "lcloud-none-" .. crypto.hex(crypto.random(8))
+         local kind = cfg.missingBucket or "NotFound"
+         assertFailure(provider, kind, b:head(none, "x"))
+         assertFailure(provider, kind, b:list(none, "", {}))
       end)
 
       it("deletes, also a missing object", function()
@@ -192,12 +233,34 @@ return function(cfg)
          r = assert(b:list(bucket, k("nothing/"), {}))
          assert.are.same({}, r.items)
          assert.is_nil(r.next)
+
+         -- pages without a delimiter
+         items, pages, token = {}, 0, nil
+         repeat
+            r = assert(b:list(bucket, k("l/"), { maxKeys = 2,
+                                                  token = token }))
+            pages = pages + 1
+            assert.are.same({}, r.prefixes)
+            for _, it_ in ipairs(r.items) do items[#items + 1] = it_.key end
+            token = r.next
+         until not token
+         table.sort(items)
+         assert.are.same({ k("l/a"), k("l/b"), k("l/c"), k("l/d/e"),
+                           k("l/d/f") }, items)
+         assert.is_true(pages >= 3, "maxKeys = 2 must give pages")
       end)
 
       itUnless("copy", "copies on the server", function()
          assert(b:put(bucket, k("c1.txt"), "copy me", {}))
          assert.is_true(b:copy(bucket, k("c1.txt"), bucket, k("c2.txt")))
          assert.are.equal("copy me", b:get(bucket, k("c2.txt")))
+      end)
+
+      itUnless("copy", "fails to copy a missing source as NotFound",
+               function()
+         assertFailure(provider, "NotFound",
+                       b:copy(bucket, k("none.txt"), bucket, k("c3.txt")))
+         assertFailure(provider, "NotFound", b:head(bucket, k("c3.txt")))
       end)
 
       itUnless("presign", "presigns a URL or says NotSupported",
@@ -210,14 +273,24 @@ return function(cfg)
             return
          end
          assert.is_string(url)
-         if cfg.fetch ~= false then
-            local status, _, body = http.request({ url = url })
+         local fetch = cfg.fetch
+         if fetch == nil then fetch = http end
+         if fetch then
+            local status, _, body = fetch.request({ url = url })
             assert.are.equal(200, status)
             assert.are.equal("presigned", body)
          end
          local put = b:presign(bucket, k("p2.txt"),
                                { expires = 600, method = "PUT" })
          assert.is_string(put)
+         if fetch then
+            -- Azure needs the blob type; the others ignore the header
+            local status = fetch.request({
+                  method = "PUT", url = put, body = "put by URL",
+                  headers = { ["x-ms-blob-type"] = "BlockBlob" } })
+            assert.is_true(status >= 200 and status < 300, status)
+            assert.are.equal("put by URL", b:get(bucket, k("p2.txt")))
+         end
       end)
 
       itUnless("multipart", "uploads in parts", function()
@@ -227,11 +300,13 @@ return function(cfg)
          local h = assert(b:mpCreate(bucket, k("mp.bin"),
                                      { contentType = "application/x-test" }))
          assert.is_true(b:mpPart(h, 1, stream.stringSource(p1)))
-         assert.is_true(b:mpPart(h, 2, stream.stringSource(p2)))
+         -- a part may be a string, as with put
+         assert.is_true(b:mpPart(h, 2, p2))
          local r = assert(b:mpComplete(h))
          assertEtag(r.etag)
          local st = assert(b:head(bucket, k("mp.bin")))
          assert.are.equal(min + 1000, st.size)
+         assert.are.equal("application/x-test", st.contentType)
          local sink, result = stream.collector()
          assert.is_true(b:get(bucket, k("mp.bin"), { sink = sink }))
          assert.are.equal(crypto.sha256Hex(p1 .. p2),

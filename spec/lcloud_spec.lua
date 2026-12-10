@@ -45,23 +45,62 @@ describe("lcloud", function()
 
    describe("auth", function()
       it("refuses unknown providers and bad cfg", function()
-         assert.has_error(function() fs:auth("ftp") end)
-         assert.has_error(function() fs:auth("memory", "key") end)
+         assert.has_error(function() fs:auth("ftp") end,
+                          "unknown provider 'ftp'")
+         assert.has_error(function() fs:auth("memory", "key") end,
+                          "auth: cfg must be a table")
       end)
 
       it("needs auth before use", function()
          local fresh = lcloud.new()
-         assert.has_error(function() fresh:exists("mem://b/x") end)
-         assert.has_error(function() fs:exists("ftp://b/x") end)
-         assert.has_error(function() fs:exists("relative/path") end)
+         assert.has_error(function() fresh:exists("mem://b/x") end,
+                          "no credentials for 'memory'; call"
+                             .. " fs:auth('memory') first")
+         assert.has_error(function() fs:exists("ftp://b/x") end,
+                          "unknown scheme 'ftp'")
+         assert.has_error(function() fs:exists("relative/path") end,
+                          "not a cloud URI: 'relative/path'")
       end)
 
       it("checks the backend interface", function()
+         -- a backend with all methods, and each time one thing missing
+         local function full()
+            local be = { limits = { minPart = 1, maxPart = 2,
+                                    maxParts = 3, maxSinglePut = 4 } }
+            for _, m in ipairs({ "head", "get", "put", "delete", "list",
+                                 "copy", "mpCreate", "mpPart",
+                                 "mpComplete", "mpAbort", "presign" }) do
+               be[m] = function() end
+            end
+            return be
+         end
+         local fake
          package.loaded["spec.support.broken"] = {
-            new = function() return { limits = {} } end }
+            new = function() return fake end }
          lcloud.backends.broken = "spec.support.broken"
-         assert.has_error(function() fs:auth("broken") end)
+         local ok, err = pcall(function()
+               fake = full()
+               assert.is_true(fs:auth("broken"))
+               for _, m in ipairs({ "head", "mpAbort", "presign" }) do
+                  fake = full()
+                  fake[m] = nil
+                  assert.has_error(function() fs:auth("broken") end,
+                                   "backend 'broken' lacks " .. m)
+               end
+               for _, f in ipairs({ "minPart", "maxSinglePut" }) do
+                  fake = full()
+                  fake.limits[f] = "1"
+                  assert.has_error(function() fs:auth("broken") end,
+                                   "backend 'broken' lacks limits." .. f)
+               end
+               fake = full()
+               fake.limits = nil
+               assert.has_error(function() fs:auth("broken") end,
+                                "backend 'broken' lacks limits.minPart")
+         end)
          lcloud.backends.broken = nil
+         package.loaded["spec.support.broken"] = nil
+         assert(ok, err)
       end)
 
       it("passes failures of the backend on", function()
@@ -78,8 +117,10 @@ describe("lcloud", function()
       end)
 
       it("refuses bad options", function()
-         assert.has_error(function() lcloud.new("fast") end)
-         assert.has_error(function() fs:ls("mem://b/", "deep") end)
+         assert.has_error(function() lcloud.new("fast") end,
+                          "lcloud.new: options must be a table")
+         assert.has_error(function() fs:ls("mem://b/", "deep") end,
+                          "ls: options must be a table")
       end)
 
       it("refuses unknown fields in opts", function()
@@ -121,12 +162,29 @@ describe("lcloud", function()
          assert.are.equal(5, fresh.opts.timeout)
          assert.are.equal(0, fresh.opts.retries)
          assert.are.equal(8000000, fresh.chunkSize)
-         for _, o in ipairs({
-               { chunkSize = "8M" }, { chunkSize = 0 }, { timeout = "60" },
-               { timeout = 0 }, { timeout = 0.5 }, { retries = -1 },
-               { retries = 1.5 }, { maxReadBytes = {} }, { proxy = 1 },
-               { caInfo = true } }) do
-            assert.has_error(function() lcloud.new(o) end)
+         local function typed(name, want, got)
+            return string.format("lcloud.new: option '%s' must be a %s,"
+                                    .. " not a %s", name, want, got)
+         end
+         local function count(name, min)
+            return string.format("lcloud.new: %s must be a whole number"
+                                    .. " >= %d", name, min)
+         end
+         for _, case in ipairs({
+               { { chunkSize = "8M" }, typed("chunkSize", "number",
+                                             "string") },
+               { { chunkSize = 0 }, count("chunkSize", 1) },
+               { { timeout = "60" }, typed("timeout", "number", "string") },
+               { { timeout = 0 }, count("timeout", 1) },
+               { { timeout = 0.5 }, count("timeout", 1) },
+               { { retries = -1 }, count("retries", 0) },
+               { { retries = 1.5 }, count("retries", 0) },
+               { { maxReadBytes = {} }, typed("maxReadBytes", "number",
+                                              "table") },
+               { { proxy = 1 }, typed("proxy", "string", "number") },
+               { { caInfo = true }, typed("caInfo", "string", "boolean") },
+         }) do
+            assert.has_error(function() lcloud.new(case[1]) end, case[2])
          end
       end)
 
@@ -257,10 +315,14 @@ describe("lcloud", function()
          assert.is_nil(r)
          assert.is_string(msg)
          assert.are.equal("NotFound", info.kind)
-         assert.has_error(function() fs:write("mem://b/dir/", "x") end)
-         assert.has_error(function() fs:read("mem://b/dir/") end)
-         assert.has_error(function() fs:read("mem://b") end)
-         assert.has_error(function() fs:write("mem://b/x", 42) end)
+         assert.has_error(function() fs:write("mem://b/dir/", "x") end,
+                          "write: URI names no object")
+         assert.has_error(function() fs:read("mem://b/dir/") end,
+                          "read: URI names no object")
+         assert.has_error(function() fs:read("mem://b") end,
+                          "read: URI names no object")
+         assert.has_error(function() fs:write("mem://b/x", 42) end,
+                          "write: data must be a string")
       end)
    end)
 
@@ -346,7 +408,9 @@ describe("lcloud", function()
       end)
 
       it("removes recursively, and only when asked", function()
-         assert.has_error(function() fs:rm("mem://b/d/") end)
+         assert.has_error(function() fs:rm("mem://b/d/") end,
+                          "rm: 'mem://b/d/' is a directory; pass"
+                             .. " recursive = true")
          assert.is_true(fs:rm("mem://b/top.txt"))
          assert.is_true(fs:rm("mem://b/top.txt"))
          assert.is_true(fs:rm("mem://b/d", { recursive = true }))
@@ -843,13 +907,13 @@ describe("lcloud", function()
                                      { method = "put", expires = 60 }))
          assert.has_error(function()
                fs:presign("mem://b/x", { method = "DELETE" })
-         end)
+         end, "presign: method must be GET or PUT")
          assert.has_error(function()
                fs:presign("mem://b/x", { expires = -1 })
-         end)
+         end, "presign: expires must be at least 1 second")
          assert.has_error(function()
                fs:presign("mem://b/x", { expires = 0.5 })
-         end)
+         end, "presign: expires must be at least 1 second")
          -- values that no date can hold are misuse, not a raw error
          for _, e in ipairs({ math.huge, 2 ^ 63, math.maxinteger,
                               1e15 }) do
@@ -899,8 +963,11 @@ describe("lcloud", function()
          assert.is_true(fs:path("mem://b/src.txt"):copyTo(
                            fs:path("mem://b/target/")))
          assert.is_true(fs:exists("mem://b/target/src.txt"))
-         assert.has_error(function() dir:rm() end)
-         assert.has_error(function() dir:read() end)
+         assert.has_error(function() dir:rm() end,
+                          "rm: 'mem://b/dir/' is a directory; pass"
+                             .. " recursive = true")
+         assert.has_error(function() dir:read() end,
+                          "read: URI names no object")
          local n = 0
          for _ in dir:glob("*") do n = n + 1 end
          assert.are.equal(1, n)
@@ -1094,6 +1161,194 @@ describe("lcloud", function()
          assert.is_true(fs:rm(d, { recursive = true }))
          assert.is_false(fs:exists(p))
          os.remove(tmp)
+      end)
+   end)
+
+   -- how often the backend saw a method
+   local function calls(be, name)
+      local n = 0
+      for _, c in ipairs(be.calls) do
+         if c == name then n = n + 1 end
+      end
+      return n
+   end
+
+   -- a failure of the service with this kind, as the backend sent it
+   local function failed(kind, r, msg, info)
+      assert.is_nil(r)
+      assert.are.equal("injected " .. kind, msg)
+      assert.are.equal(kind, info.kind)
+      assert.are.equal("memory", info.provider)
+   end
+
+   describe("failures of the service", function()
+      before_each(function()
+         assert(fs:write("mem://b/d/o.txt", "x"))
+      end)
+
+      it("reach the caller of exists, not as false", function()
+         b:inject("head", "AccessDenied")
+         failed("AccessDenied", fs:exists("mem://b/d/o.txt"))
+         b:inject("list", "AccessDenied")
+         failed("AccessDenied", fs:exists("mem://b/d/"))
+         -- the HEAD of an empty real folder, after an empty listing
+         b:inject("head", "Server")
+         failed("Server", fs:exists("mem://b/e/"))
+         -- a missing bucket is just not there
+         assert.is_false(fs:exists("mem://none/x"))
+      end)
+
+      it("reach the caller of stat", function()
+         b:inject("head", "AccessDenied")
+         failed("AccessDenied", fs:stat("mem://b/d/o.txt"))
+         b:inject("list", "Server")
+         failed("Server", fs:stat("mem://b/d/"))
+         b:inject("head", "Throttled")
+         failed("Throttled", fs:stat("mem://b/e/"))
+      end)
+
+      it("reach the caller of ls and glob", function()
+         b:inject("list", "AccessDenied")
+         failed("AccessDenied", fs:ls("mem://b/d/"))
+         b:inject("list", "Server")
+         failed("Server", fs:glob("mem://b/d/*.txt"))
+         b:inject("list", "Throttled")
+         failed("Throttled", fs:ls("mem://b/d/", { recursive = true }))
+      end)
+
+      it("make ls and glob on a missing bucket fail as NotFound",
+         function()
+            local r, _, info = fs:ls("mem://none/")
+            assert.is_nil(r)
+            assert.are.equal("NotFound", info.kind)
+            assert.are.equal("NoSuchBucket", info.code)
+            r, _, info = fs:glob("mem://none/*.txt")
+            assert.is_nil(r)
+            assert.are.equal("NotFound", info.kind)
+      end)
+
+      it("reach the caller of rm", function()
+         b:inject("delete", "AccessDenied")
+         failed("AccessDenied", fs:rm("mem://b/d/o.txt"))
+         assert.is_true(fs:exists("mem://b/d/o.txt"))
+         -- recursive without deleteTree: the listing, then a delete
+         b:inject("list", "Server")
+         failed("Server", fs:rm("mem://b/d/", { recursive = true }))
+         b:inject("delete", "Server")
+         failed("Server", fs:rm("mem://b/d/", { recursive = true }))
+         assert.is_true(fs:exists("mem://b/d/o.txt"))
+         -- with deleteTree
+         local t = lcloud.new()
+         assert(t:auth("memory", { buckets = { "b" }, deleteTree = true }))
+         local tb = t.backends.memory
+         assert(t:write("mem://b/d/o.txt", "x"))
+         tb:inject("deleteTree", "Server")
+         failed("Server", t:rm("mem://b/d/", { recursive = true }))
+         assert.is_true(t:exists("mem://b/d/o.txt"))
+      end)
+   end)
+
+   describe("failures of a multipart upload", function()
+      -- 10 bytes in parts of 4
+      local data = "0123456789"
+
+      it("make nothing when mpCreate fails", function()
+         b:inject("mpCreate", "AccessDenied")
+         failed("AccessDenied", fs:write("mem://b/m.bin", data))
+         assert.are.equal(0, calls(b, "mpPart"))
+         assert.are.equal(0, calls(b, "mpAbort"))
+         assert.are.equal(0, memory.openUploads(b))
+      end)
+
+      it("abort the upload when a part fails", function()
+         b:inject("mpPart", "Server", nil, 1)
+         failed("Server", fs:write("mem://b/m.bin", data))
+         assert.are.equal(2, calls(b, "mpPart"))
+         assert.are.equal(1, calls(b, "mpAbort"))
+         assert.are.equal(0, memory.openUploads(b))
+         assert.is_false(fs:exists("mem://b/m.bin"))
+      end)
+
+      it("abort the upload when the completion fails", function()
+         b:inject("mpComplete", "Conflict")
+         failed("Conflict", fs:write("mem://b/m.bin", data))
+         assert.are.equal(3, calls(b, "mpPart"))
+         assert.are.equal(1, calls(b, "mpAbort"))
+         assert.are.equal(0, memory.openUploads(b))
+         assert.is_false(fs:exists("mem://b/m.bin"))
+      end)
+
+      it("abort the upload when a part of the file cannot be opened",
+         function()
+            local stream = require("lcloud.core.stream")
+            local src = tmpFile(data)
+            local fileSource = stream.fileSource
+            stream.fileSource = function(path, offset, len)
+               if offset > 0 then
+                  return stream.localFailure(path .. ": gone", "ReadError")
+               end
+               return fileSource(path, offset, len)
+            end
+            local ok, r, msg, info = pcall(fs.upload, fs, src,
+                                           "mem://b/m.bin")
+            stream.fileSource = fileSource
+            os.remove(src)
+            assert.is_true(ok, r)
+            assert.is_nil(r)
+            assert.are.equal(src .. ": gone", msg)
+            assert.are.equal("local", info.provider)
+            assert.are.equal("ReadError", info.code)
+            assert.are.equal(1, calls(b, "mpPart"))
+            assert.are.equal(1, calls(b, "mpAbort"))
+            assert.are.equal(0, memory.openUploads(b))
+      end)
+   end)
+
+   describe("part sizes", function()
+      -- an fs with the given limits and chunkSize
+      local function sized(limits, chunkSize)
+         local t = lcloud.new({ chunkSize = chunkSize })
+         assert(t:auth("memory", { buckets = { "b" }, limits = limits }))
+         return t, t.backends.memory
+      end
+
+      it("grow to whole MiB beyond maxParts", function()
+         -- 2.5 MiB in at most 2 parts: 1.25 MiB, raised to 2 MiB
+         local t, tb = sized({ maxParts = 2, maxPart = 4 * 1024 ^ 2,
+                               maxSinglePut = 8 }, 4)
+         local big = string.rep("m", math.floor(2.5 * 1024 ^ 2))
+         assert.is_true(t:write("mem://b/big.bin", big))
+         assert.are.equal(2, calls(tb, "mpPart"))
+         assert.are.equal(big, t:read("mem://b/big.bin"))
+      end)
+
+      it("fail as TooLarge when even that exceeds maxPart", function()
+         local t, tb = sized({ maxParts = 2, maxPart = 1024 ^ 2,
+                               maxSinglePut = 8 }, 4)
+         local r, msg, info = t:write("mem://b/big.bin",
+                                      string.rep("m", 2.5 * 1024 ^ 2))
+         assert.is_nil(r)
+         assert.are.equal("object too large for the provider", msg)
+         assert.are.equal("Invalid", info.kind)
+         assert.are.equal("TooLarge", info.code)
+         assert.are.equal("memory", info.provider)
+         assert.are.equal(0, calls(tb, "mpCreate"))
+      end)
+
+      it("follow chunkSize per call, raised to minPart", function()
+         local t, tb = sized({ minPart = 4, maxSinglePut = 8 }, 4)
+         -- default 4: three parts; per call 5: two
+         assert.is_true(t:write("mem://b/a.bin", "0123456789"))
+         assert.are.equal(3, calls(tb, "mpPart"))
+         local src = tmpFile("0123456789")
+         assert.is_true(t:upload(src, "mem://b/b.bin", { chunkSize = 5 }))
+         os.remove(src)
+         assert.are.equal(5, calls(tb, "mpPart"))
+         assert.are.equal("0123456789", t:read("mem://b/b.bin"))
+         -- chunkSize 2 below minPart 4: parts of 4 again
+         assert.is_true(t:write("mem://b/c.bin", "0123456789",
+                                { chunkSize = 2 }))
+         assert.are.equal(8, calls(tb, "mpPart"))
       end)
    end)
 end)

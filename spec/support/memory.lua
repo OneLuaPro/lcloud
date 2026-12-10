@@ -8,6 +8,10 @@
 -- instances), `folders` (behave like Azure with a hierarchical
 -- namespace: parents become real folders), `deleteTree` (offer the
 -- optional `deleteTree` method).
+--
+-- `b:inject(method, kind, code, skip)` makes a later call of `method`
+-- fail like a service would: the call after `skip` (default 0) more
+-- calls returns `nil, msg, info` with that `kind` and `code`, once.
 -- @module spec.support.memory
 
 local crypto = require("lcloud.core.crypto")
@@ -35,7 +39,22 @@ function M.new(cfg)
    b.folders = cfg.folders
    if cfg.deleteTree then b.deleteTree = Backend.removeTree end
    b.calls = {}
+   b.faults = {}
    return b
+end
+
+-- the status of an injected failure, as a service would send it
+local statusOfKind = {
+   NotFound = 404, AccessDenied = 403, Auth = 403, Conflict = 409,
+   Invalid = 400, Throttled = 503, Server = 500,
+}
+
+--- Let a later call of `method` fail; see the module.
+function Backend:inject(method, kind, code, skip)
+   local queue = self.faults[method] or {}
+   queue[#queue + 1] = { kind = kind, code = code or kind,
+                         skip = skip or 0 }
+   self.faults[method] = queue
 end
 
 function Backend:fail(kind, code, msg, status)
@@ -292,6 +311,32 @@ function Backend:presign(bucket, key, o)
    end
    return string.format("memory://%s/%s?method=%s&expires=%d", bucket, key,
                         o.method, o.expires)
+end
+
+-- every method can fail on demand (see inject); "deleteTree" is the
+-- name of removeTree
+for name, method in pairs({ head = "head", get = "get", put = "put",
+                            delete = "delete", list = "list",
+                            copy = "copy", mpCreate = "mpCreate",
+                            mpPart = "mpPart", mpComplete = "mpComplete",
+                            mpAbort = "mpAbort", presign = "presign",
+                            removeTree = "deleteTree" }) do
+   local real = Backend[name]
+   Backend[name] = function(self, ...)
+      local queue = self.faults[method]
+      local f = queue and queue[1]
+      if f then
+         if f.skip > 0 then
+            f.skip = f.skip - 1
+         else
+            table.remove(queue, 1)
+            self:record(method)
+            return self:fail(f.kind, f.code, "injected " .. f.code,
+                             statusOfKind[f.kind])
+         end
+      end
+      return real(self, ...)
+   end
 end
 
 --- Number of unfinished multipart uploads.

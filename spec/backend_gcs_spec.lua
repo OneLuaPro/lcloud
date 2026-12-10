@@ -97,7 +97,7 @@ do
       name = "gcs against the fake, path style",
       provider = "gcs",
       bucket = BUCKET,
-      fetch = false,
+      fetch = fake.http,
       new = function() return (load(fake.http, gcsCfg())) end,
    })
 end
@@ -108,7 +108,7 @@ do
       name = "gcs against the fake, virtual-hosted",
       provider = "gcs",
       bucket = BUCKET,
-      fetch = false,
+      fetch = fake.http,
       new = function()
          return (load(fake.http, gcsCfg({ urlStyle = "vhost" })))
       end,
@@ -174,14 +174,16 @@ describe("gcs specifics", function()
 
       it("raises errors for a wrong cfg", function()
          local f = newFake()
-         assert.has_error(function() load(f.http, "key") end)
-         assert.has_error(function() load(f.http, { keyId = KEY_ID }) end)
+         assert.has_error(function() load(f.http, "key") end,
+                          "gcs: cfg must be a table")
+         assert.has_error(function() load(f.http, { keyId = KEY_ID }) end,
+                          "gcs: cfg.keyId and cfg.secret are required")
          assert.has_error(function()
                load(f.http, { keyId = 42, secret = SECRET })
-         end)
+         end, "gcs: cfg.keyId must be a non-empty string")
          assert.has_error(function()
                load(f.http, gcsCfg({ urlStyle = "sideways" }))
-         end)
+         end, "gcs: cfg.urlStyle must be \"vhost\" or \"path\"")
       end)
    end)
 
@@ -432,6 +434,8 @@ describe("gcs specifics", function()
       }
       for _, c in ipairs(cases) do
          it(c[1] .. " " .. c[2] .. " is " .. c[3], function()
+            -- one attempt: the mapping, not the repeats
+            b.http.retries = 0
             fake:inject(function()
                   return fake:error(c[1], c[2], "message of " .. c[2])
             end)
@@ -443,6 +447,7 @@ describe("gcs specifics", function()
       end
 
       it("maps an unknown code by its status", function()
+         b.http.retries = 0               -- one attempt each
          for status, kind in pairs({ [429] = "Throttled", [500] = "Server",
                                      [400] = "Invalid",
                                      [404] = "NotFound",
@@ -495,6 +500,7 @@ describe("gcs specifics", function()
       end)
 
       it("passes failures of the transport on as gcs, masked", function()
+         b.http.retries = 0               -- one attempt
          fake:inject(function(_, r)
                return errors.fail("connect failed: " .. SECRET,
                                   { provider = r.opts.provider,
@@ -581,7 +587,7 @@ describe("gcs specifics", function()
          assert(b:presign(BUCKET, "k", { expires = 7 * 24 * 3600 }))
          assert.has_error(function()
                b:presign(BUCKET, "k", { expires = 7 * 24 * 3600 + 1 })
-         end)
+         end, "gcs: expires must be an integer from 1 to 604800")
       end)
    end)
 
@@ -635,10 +641,15 @@ describe("gcs specifics", function()
 
    describe("misuse", function()
       it("raises errors for wrong arguments", function()
-         assert.has_error(function() b:head(nil, "k") end)
-         assert.has_error(function() b:head(BUCKET, nil) end)
-         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end)
-         assert.has_error(function() b:get(BUCKET, {}, {}) end)
+         assert.has_error(function() b:head(nil, "k") end,
+                          "gcs: bucket must be a non-empty string")
+         assert.has_error(function() b:head(BUCKET, nil) end,
+                          "gcs: key must be a non-empty string")
+         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end,
+                          "gcs: source must be a string or have read()"
+                             .. " and size")
+         assert.has_error(function() b:get(BUCKET, {}, {}) end,
+                          "gcs: key must be a non-empty string")
       end)
    end)
 end)

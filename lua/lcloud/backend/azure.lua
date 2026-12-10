@@ -809,7 +809,7 @@ end
 --- Upload one block.
 -- @tab h the handle of `mpCreate`
 -- @int n the part number, from 1
--- @tab src a source of fixed size (not a string)
+-- @param src the data: a string or a source of fixed size
 -- @func[opt] progress `function(done, total)`; `false` aborts
 -- @treturn ?bool `true`
 -- @treturn ?string message
@@ -821,13 +821,17 @@ function Backend:mpPart(h, n, src, progress)
    if math.type(n) ~= "integer" or n < 1 or n > M.limits.maxParts then
       error("azure: bad part number " .. tostring(n), 2)
    end
-   if type(src) ~= "table" then
-      error("azure: mpPart needs a source", 2)
+   local r = { method = "PUT", container = h.container, key = h.key,
+               query = { comp = "block", blockid = blockId(h, n) },
+               progress = progress }
+   if type(src) == "string" then
+      r.body = src
+   elseif type(src) == "table" then
+      r.source = src
+   else
+      error("azure: mpPart needs a string or a source", 2)
    end
-   local status, msg, info = self:call({
-         method = "PUT", container = h.container, key = h.key,
-         query = { comp = "block", blockid = blockId(h, n) },
-         source = src, progress = progress })
+   local status, msg, info = self:call(r)
    if not status then return nil, msg, info end
    h.parts[n] = true
    h.sent = true

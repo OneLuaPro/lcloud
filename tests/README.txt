@@ -53,6 +53,9 @@ Switches of the tests
                           accounts above
   LCLOUD_TEST_PROXY       a proxy URL for the scenario proxy of
                           tests/live/s3.lua and gcs.lua
+  LCLOUD_TEST_LUA         the Lua interpreter of the local test
+                          server (default: the one of busted, or
+                          lua.exe next to busted.exe)
   CURL_CA_INFO            the CA bundle, where curl does not find one
 
 

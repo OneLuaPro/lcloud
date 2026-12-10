@@ -7,9 +7,12 @@ describe("lcloud.path", function()
       assert.are.same({ "az", "container", "" },
                       { path.parse("az://container") })
       assert.are.same({ "gs", "b", "dir/" }, { path.parse("GS://b/dir/") })
-      assert.has_error(function() path.parse("/local/file") end)
-      assert.has_error(function() path.parse("s3://") end)
-      assert.has_error(function() path.parse(42) end)
+      assert.has_error(function() path.parse("/local/file") end,
+                       "not a cloud URI: '/local/file'")
+      assert.has_error(function() path.parse("s3://") end,
+                       "not a cloud URI: 's3://'")
+      assert.has_error(function() path.parse(42) end,
+                       "cloud URI expected, got number")
       assert.is_true(path.isUri("s3://b"))
       assert.is_false(path.isUri("C:\\data\\x.csv"))
       assert.is_false(path.isUri(nil))
@@ -65,13 +68,16 @@ describe("lcloud.path", function()
       assert.are.equal("s3://b/export/x",
                        (path.new(nil, "s3://b/export") / "x"):uri())
       assert.are.equal("s3://b/x", (path.new(nil, "s3://b") / "x"):uri())
-      assert.has_error(function() return base / "/abs" end)
-      assert.has_error(function() return base / "s3://c/d" end)
-      assert.has_error(function() return base:join(1) end)
+      assert.has_error(function() return base / "/abs" end,
+                       "cannot join an absolute path: '/abs'")
+      assert.has_error(function() return base / "s3://c/d" end,
+                       "cannot join an absolute path: 's3://c/d'")
+      assert.has_error(function() return base:join(1) end,
+                       "path component must be a string")
    end)
 
    it("needs an fs object for I/O", function()
       local p = path.new(nil, "s3://b/x")
-      assert.has_error(function() p:exists() end)
+      assert.has_error(function() p:exists() end, "this path has no fs object")
    end)
 end)

@@ -978,7 +978,8 @@ describe("azure backend, offline", function()
 
       it("wants a prefix ending in a slash", function()
          if not knowsFolders() then return end
-         assert.has_error(function() b:deleteTree("cont", "t") end)
+         assert.has_error(function() b:deleteTree("cont", "t") end,
+                          "azure: deleteTree needs a prefix ending in '/'")
       end)
    end)
 
@@ -1222,17 +1223,21 @@ describe("azure backend, offline", function()
 
       it("refuses an endpoint other than http or https (N12b)",
          function()
+            local function bad(ep)
+               return "azure: bad endpoint '" .. ep .. "'; it must start"
+                  .. " with http:// or https://"
+            end
             for _, ep in ipairs({ "ftp://acc.example/", "file:///tmp/x",
                                   "acc.blob.core.windows.net" }) do
                assert.has_error(function()
                      new({ accountName = ACCOUNT, accountKey = KEY,
                            endpoint = ep })
-               end)
+               end, bad(ep))
             end
             assert.has_error(function()
                   new({ connectionString = "BlobEndpoint=gopher://x/;"
                            .. "AccountName=acc;AccountKey=" .. KEY })
-            end)
+            end, bad("gopher://x/"))
             local up = new({ accountName = ACCOUNT, accountKey = KEY,
                              endpoint = "HTTPS://acc.example" })
             fake.route = function() return 200, {}, "x" end
@@ -1280,7 +1285,7 @@ describe("azure backend, offline", function()
          for _, n in ipairs({ 0, -1, 1.5, "10" }) do
             assert.has_error(function()
                   b:list("cont", "", { maxKeys = n })
-            end)
+            end, "azure: maxKeys must be a positive integer")
          end
          assert.are.equal(0, #fake.requests)
       end)
@@ -1425,6 +1430,95 @@ describe("azure backend, offline", function()
          assert.is_nil(msg:find("SECRETSIG", 1, true), msg)
       end)
    end)
+   describe("misuse", function()
+      local b
+      before_each(function()
+         b = new({ connectionString = CS })
+         fake.route = function() return 201, { etag = '"0x1"' } end
+      end)
+
+      -- each call raises exactly this error and sends nothing
+      local function misuse(msg, fn)
+         local n = #fake.requests
+         assert.has_error(fn, msg)
+         assert.are.equal(n, #fake.requests)
+      end
+
+      it("refuses bad container and blob names", function()
+         local container = "azure: container must be a non-empty string"
+         local key = "azure: key must be a non-empty string"
+         misuse(container, function() b:head("", "k") end)
+         misuse(container, function() b:head(nil, "k") end)
+         misuse(key, function() b:head("cont", "") end)
+         misuse(key, function() b:get("cont", 5) end)
+         misuse(container, function() b:list(7, "", {}) end)
+         misuse(key, function() b:put("cont", {}, "x", {}) end)
+      end)
+
+      it("refuses a bad range and a bad source", function()
+         for _, range in ipairs({ { -1 }, { 1.5 }, { 5, 2 }, { "1" } }) do
+            misuse("azure: bad range", function()
+                      b:get("cont", "k", { range = range })
+            end)
+         end
+         misuse("azure: put needs a string or a source", function()
+                   b:put("cont", "k", 42, {})
+         end)
+      end)
+
+      it("refuses bad upload handles and part numbers", function()
+         local handle = "azure: %s needs an upload handle"
+         misuse(handle:format("mpPart"), function()
+                   b:mpPart({}, 1, "x")
+         end)
+         misuse(handle:format("mpComplete"), function()
+                   b:mpComplete(nil)
+         end)
+         misuse(handle:format("mpAbort"), function() b:mpAbort("h") end)
+         local h = assert(b:mpCreate("cont", "k", {}))
+         for _, n in ipairs({ 0, 50001, 1.5 }) do
+            misuse("azure: bad part number " .. n, function()
+                      b:mpPart(h, n, "x")
+            end)
+         end
+         misuse("azure: mpPart needs a string or a source", function()
+                   b:mpPart(h, 1, 42)
+         end)
+      end)
+
+      it("refuses a bad method or expiry for presign", function()
+         misuse("azure: presign method must be GET or PUT", function()
+                   b:presign("cont", "k", { method = "DELETE" })
+         end)
+         for _, e in ipairs({ 0, -5 }) do
+            misuse("azure: presign expires must be a positive number",
+                   function() b:presign("cont", "k", { expires = e }) end)
+         end
+      end)
+
+      it("refuses incomplete or wrong cfg", function()
+         for _, case in ipairs({
+               { "azure: connection string without AccountKey or"
+                    .. " SharedAccessSignature",
+                 { connectionString = "AccountName=" .. ACCOUNT } },
+               { "azure: a service principal needs tenantId, clientId and"
+                    .. " clientSecret",
+                 { tenantId = "tid", clientId = "cid",
+                   accountName = ACCOUNT } },
+               { "azure: cfg needs connectionString, accountKey, sasToken"
+                    .. " or a service principal",
+                 { accountName = ACCOUNT } },
+               { "azure: cfg needs accountName", { accountKey = KEY } },
+               { "azure: cfg.accountName must be a non-empty string",
+                 { accountName = 5, accountKey = KEY } },
+               { "azure: cfg.sasToken must be a non-empty string",
+                 { accountName = ACCOUNT, sasToken = "" } },
+               { "azure: cfg must be a table", "AccountName=x" } }) do
+            assert.has_error(function() new(case[2]) end, case[1])
+         end
+      end)
+   end)
+
 end)
 
 ----------------------------------------------------------------------
@@ -1468,10 +1562,12 @@ describe("azure backend against the fake Azure", function()
       return
    end
 
-   -- presigned URLs are fetched below, through the fake
+   -- presigned URLs are fetched through the fake; the SAS token is one
+   -- of the container, so another container fails as Auth (403)
    for _, run in ipairs({
          { "with Shared Key", { connectionString = CS } },
-         { "with a SAS token, path style", { connectionString = SAS_CS } },
+         { "with a SAS token, path style", { connectionString = SAS_CS },
+           nil, "Auth" },
          { "with a service principal", SP },
          { "with Shared Key and a hierarchical namespace",
            { connectionString = CS }, { hns = true } },
@@ -1481,7 +1577,8 @@ describe("azure backend against the fake Azure", function()
          name = "azure " .. run[1] .. " against the fake",
          provider = "azure",
          bucket = CONTAINER,
-         fetch = false,
+         fetch = service.http,
+         missingBucket = run[4],
          new = function() return backendOf(service, run[2]) end,
       })
    end
@@ -1493,6 +1590,17 @@ describe("azure backend against the fake Azure", function()
          service = newService()
          b = backendOf(service, { connectionString = CS })
          prefix = "lcloud_azure/" .. crypto.hex(crypto.random(6)) .. "/"
+      end)
+
+      it("repeats a GET after 500 through core.http", function()
+         -- the clients of the fake are real ones (spec/support/fakeclient)
+         assert(b:put(CONTAINER, prefix .. "r.txt", "again", {}))
+         local before = #service.requests
+         service:inject(function()
+               return service:error(500, "InternalError", "oops")
+         end)
+         assert.are.equal("again", b:get(CONTAINER, prefix .. "r.txt"))
+         assert.are.equal(before + 2, #service.requests)
       end)
 
       it("reports a wrong key as Auth", function()

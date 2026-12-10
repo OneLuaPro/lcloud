@@ -57,8 +57,10 @@ describe("core.stream", function()
       end)
 
       it("refuses ranges beyond the end", function()
-         assert.has_error(function() stream.fileSource(path, 11) end)
-         assert.has_error(function() stream.fileSource(path, 5, 6) end)
+         assert.has_error(function() stream.fileSource(path, 11) end,
+                          "offset beyond the end of " .. path)
+         assert.has_error(function() stream.fileSource(path, 5, 6) end,
+                          "size beyond the end of " .. path)
       end)
 
       it("writes through a file sink", function()

@@ -54,7 +54,8 @@ describe("core.xml", function()
       assert.is_nil(xml.parse("<a><b></a>"))
       assert.is_nil(xml.parse("<a>"))
       assert.is_nil(xml.parse("<a><![CDATA[x]]></a>"))
-      assert.has_error(function() xml.parse(nil) end)
+      assert.has_error(function() xml.parse(nil) end,
+                       "xml.parse expects a string")
    end)
 
    it("writes documents", function()

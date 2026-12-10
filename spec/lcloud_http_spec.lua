@@ -17,14 +17,7 @@ if not okLuv then
    return
 end
 
-local function startServer()
-   local exe = luv.exepath()
-   local cmd = string.format('"%s" "spec/support/server.lua"', exe)
-   if package.config:sub(1, 1) == "\\" then cmd = '"' .. cmd .. '"' end
-   local proc = assert(io.popen(cmd, "r"))
-   local port = assert(tonumber(proc:read("l")), "server did not start")
-   return proc, "http://127.0.0.1:" .. port
-end
+local testserver = require("spec.support.testserver")
 
 -- a backend whose get() goes through core.http to /bytes/<key> of the
 -- test server, as the real backends do; enough for fs:read and
@@ -61,7 +54,7 @@ describe("lcloud over core.http", function()
    local proc, base, fs
 
    setup(function()
-      proc, base = startServer()
+      proc, base = testserver.start()
       package.loaded["spec.support.srv"] = serverBackend(base)
       lcloud.backends.srv = "spec.support.srv"
       lcloud.schemes.srv = "srv"
@@ -71,8 +64,7 @@ describe("lcloud over core.http", function()
 
    teardown(function()
       fs.backends.srv.http:close()
-      http.new():request({ url = base .. "/quit" })
-      proc:close()
+      testserver.stop(proc, base)
       lcloud.backends.srv, lcloud.schemes.srv = nil, nil
    end)
 

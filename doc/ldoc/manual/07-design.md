@@ -100,7 +100,8 @@ The API chooses between `put` and the multipart methods from
 <tr><td><code>mpCreate(bucket, key, o)</code></td>
 <td>a handle of a multipart upload</td></tr>
 <tr><td><code>mpPart(h, n, src, progress)</code></td>
-<td><code>true</code>; part <code>n</code>, from 1</td></tr>
+<td><code>true</code>; part <code>n</code>, from 1; <code>src</code>
+is a string or a source, as with <code>put</code></td></tr>
 <tr><td><code>mpComplete(h)</code></td><td><code>{etag}</code></td></tr>
 <tr><td><code>mpAbort(h)</code></td>
 <td><code>true</code> once nothing is left open</td></tr>

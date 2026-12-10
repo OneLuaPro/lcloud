@@ -4,7 +4,7 @@
 local http = require("lcloud.core.http")
 local stream = require("lcloud.core.stream")
 
-local okLuv, luv = pcall(require, "luv")
+local okLuv = pcall(require, "luv")
 
 -- http.caBundle reads the environment through util.var; the tests
 -- replace that, since OneLuaPro sets CURL_CA_INFO
@@ -137,15 +137,6 @@ describe("core.http without a server", function()
    end)
 end)
 
-local function startServer()
-   local exe = luv.exepath()
-   local cmd = string.format('"%s" "spec/support/server.lua"', exe)
-   if package.config:sub(1, 1) == "\\" then cmd = '"' .. cmd .. '"' end
-   local proc = assert(io.popen(cmd, "r"))
-   local port = assert(tonumber(proc:read("l")), "server did not start")
-   return proc, "http://127.0.0.1:" .. port
-end
-
 if not okLuv then
    describe("core.http", function()
       pending("needs luv for the local test server")
@@ -153,16 +144,59 @@ if not okLuv then
    return
 end
 
+local testserver = require("spec.support.testserver")
+
+describe("the test server", function()
+   local luv = require("luv")
+   local files = require("spec.support.files")
+   local exepath = luv.exepath
+
+   after_each(function()
+      luv.exepath, testserver.var = exepath, os.getenv
+   end)
+
+   it("runs in lua, not in the busted launcher", function()
+      -- the launcher busted.exe of OneLuaPro is what luv.exepath names
+      -- there; lua.exe (Windows) or lua next to it takes its place
+      local windows = package.config:sub(1, 1) == "\\"
+      local dir = files.tmpFile():match("^(.*)[/\\]")
+      local lua = dir .. (windows and "/lua.exe" or "/lua")
+      local f = assert(io.open(lua, "wb"))
+      f:close()
+      testserver.var = function() return nil end
+      luv.exepath = function() return dir .. "/busted.exe" end
+      local ok, got = pcall(testserver.interpreter)
+      os.remove(lua)
+      assert(ok, got)
+      assert.are.equal(lua, got)
+      -- a Lua interpreter stays itself
+      for _, name in ipairs({ "lua", "lua.exe", "lua5.4", "LUA54.EXE" }) do
+         luv.exepath = function() return dir .. "/" .. name end
+         assert.are.equal(dir .. "/" .. name, testserver.interpreter())
+      end
+      -- without lua next to the launcher, a message that says what
+      -- to do
+      luv.exepath = function() return dir .. "/busted.exe" end
+      assert.has_error(function() testserver.interpreter() end,
+                       "no Lua interpreter for the test server next to "
+                          .. dir .. "/busted.exe; set LCLOUD_TEST_LUA")
+      -- LCLOUD_TEST_LUA wins
+      testserver.var = function(name)
+         return name == "LCLOUD_TEST_LUA" and "C:\\x\\lua.exe" or nil
+      end
+      assert.are.equal("C:\\x\\lua.exe", testserver.interpreter())
+   end)
+end)
+
 describe("core.http", function()
    local proc, base, client, sleeps
 
    setup(function()
-      proc, base = startServer()
+      proc, base = testserver.start()
    end)
 
    teardown(function()
-      http.new():request({ url = base .. "/quit" })
-      proc:close()
+      testserver.stop(proc, base)
    end)
 
    before_each(function()
@@ -295,7 +329,7 @@ describe("core.http", function()
       assert.are.equal(3, #sleeps)
       assert.has_error(function()
             client:request({ url = base .. "/echo", budget = { left = "1" } })
-      end)
+      end, "request budget must be {left = <integer>}")
    end)
 
    it("does not repeat with a source that cannot rewind", function()
@@ -320,6 +354,62 @@ describe("core.http", function()
       assert.are.equal("test", info.provider)
       assert.are.equal("Transport", info.kind)
       assert.is_true(info.retryable)
+      assert.are.equal(1, #sleeps)
+   end)
+
+   it("does not repeat once bytes reached the sink", function()
+      -- a repeat would write the first bytes into the sink again
+      local c = http.new({ provider = "test", timeout = 1, retries = 2,
+                           sleep = function(s) sleeps[#sleeps + 1] = s end })
+      local got = {}
+      local r, _, info = c:request({
+            url = base .. "/stall", idempotent = true,
+            sink = function(chunk) got[#got + 1] = chunk; return true end })
+      c:close()
+      assert.is_nil(r)
+      assert.are.equal("Timeout", info.kind)
+      assert.is_true(info.retryable)
+      assert.are.equal("123", table.concat(got))
+      assert.are.same({}, sleeps)
+   end)
+
+   it("does not repeat when the source cannot go back", function()
+      -- rewind gives false, or nil and a message
+      for _, case in ipairs({ { false }, {} }) do
+         local back = case[1]
+         local src = stream.stringSource("x")
+         local calls = 0
+         src.rewind = function()
+            calls = calls + 1
+            return back, "cannot seek"
+         end
+         local status = client:request({ method = "PUT",
+                                         url = base .. "/flaky/r"
+                                            .. tostring(back) .. "/1",
+                                         source = src, idempotent = true })
+         assert.are.equal(503, status)
+         assert.are.equal(1, calls)
+      end
+      assert.are.same({}, sleeps)
+   end)
+
+   it("repeats after a transport error and then succeeds", function()
+      -- the first attempt fails as a broken connection would
+      local once, n = client.once, 0
+      client.once = function(self, req)
+         n = n + 1
+         if n == 1 then
+            return nil, "connection reset", require("lcloud.core.errors")
+               .info({ provider = "test", kind = "Transport" })
+         end
+         return once(self, req)
+      end
+      local status, _, body = client:request({ url = base .. "/bytes/3",
+                                               idempotent = true })
+      client.once = nil
+      assert.are.equal(200, status)
+      assert.are.equal("012", body)
+      assert.are.equal(2, n)
       assert.are.equal(1, #sleeps)
    end)
 
@@ -371,15 +461,17 @@ describe("core.http", function()
    end)
 
    it("refuses malformed requests", function()
-      assert.has_error(function() client:request("http://x") end)
-      assert.has_error(function() client:request({}) end)
+      assert.has_error(function() client:request("http://x") end,
+                       "request must be a table")
+      assert.has_error(function() client:request({}) end,
+                       "request needs a url")
       assert.has_error(function()
             client:request({ url = "http://x", body = "a",
                              source = stream.stringSource("b") })
-      end)
+      end, "request has both body and source")
       assert.has_error(function()
             client:request({ url = "http://x", source = {} })
-      end)
+      end, "request source needs read() and size")
    end)
 
    it("reports a bad CA bundle as Certificate", function()
