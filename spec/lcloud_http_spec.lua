@@ -68,6 +68,8 @@ describe("lcloud over core.http", function()
       lcloud.backends.srv, lcloud.schemes.srv = nil, nil
    end)
 
+   after_each(files.removeAll)
+
    -- the calls of a progress function
    local function recorder()
       local calls = {}

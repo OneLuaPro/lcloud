@@ -18,7 +18,7 @@
 --   AZURE_STORAGE_ACCOUNT             the service principal (scenario sp,
 --                                     and existing); it needs the role
 --                                     "Storage Blob Data Contributor"
---   AZURE_TEST_CONTAINER              the container (default duckdbtest)
+--   AZURE_TEST_CONTAINER              the container (required)
 --   AZURE_TEST_BLOB                   an existing blob in it, only read
 --                                     (scenario existing)
 --   CURL_CA_INFO, CURL_CA_BUNDLE      the CA bundle, if curl needs one
@@ -105,7 +105,7 @@ local SP = {
 }
 local hasSp = SP.tenantId and SP.clientId and SP.clientSecret
    and SP.accountName
-local CONTAINER = var("AZURE_TEST_CONTAINER") or "duckdbtest"
+local CONTAINER = var("AZURE_TEST_CONTAINER")
 local BLOB = var("AZURE_TEST_BLOB")
 local PREFIX = "lcloud_live/" .. crypto.hex(crypto.random(6)) .. "/"
 
@@ -604,6 +604,11 @@ for _, name in ipairs(args.scenario) do
       os.exit(2)
    end
    selected[name] = true
+end
+
+if not CONTAINER then
+   io.stderr:write("set AZURE_TEST_CONTAINER to the test container\n")
+   os.exit(2)
 end
 
 print("lcloud live test: azure")

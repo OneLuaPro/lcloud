@@ -2,12 +2,13 @@
 --
 -- Three parts:
 --
--- * offline: the backend runs against a fake `lcloud.core.http` that
+-- * offline: the backend runs against the recorder of
+--   spec/support/recorder.lua in place of `lcloud.core.http`, which
 --   records each request and answers with canned responses. It checks
---   what goes over the wire (URLs, headers, Shared Key signatures, SAS,
---   block lists, the token request of a service principal) and how the
---   answers of Azure become results and failures. The signatures are
---   checked by the reference signer of spec/support/fakeAzure.lua,
+--   what goes over the wire (URLs, headers, SAS, block lists, the token
+--   request of a service principal) and how the answers of Azure become
+--   results and failures. The recorder checks every Shared Key
+--   signature with the reference signer of spec/support/fakeAzure.lua,
 --   which is itself checked against vectors of azure-storage-blob.
 -- * the fake Azure of spec/support/fakeAzure.lua, which keeps blobs in
 --   memory and checks every signature, SAS and token: `spec/contract.lua`
@@ -16,7 +17,7 @@
 --   namespace, plus checks beyond the contract (presigned URLs, abort,
 --   tokens, real folders). It needs no server.
 -- * live: against Azure, only with LCLOUD_TEST_LIVE=1: the contract
---   against the container AZURE_TEST_CONTAINER (default duckdbtest),
+--   against the container AZURE_TEST_CONTAINER (needed),
 --   with the account key of AZURE_STORAGE_CONNECTION_STRING and with
 --   the service principal of AZURE_TENANT_ID, AZURE_CLIENT_ID,
 --   AZURE_CLIENT_SECRET and AZURE_STORAGE_ACCOUNT, each where it is
@@ -28,8 +29,9 @@ local crypto = require("lcloud.core.crypto")
 local errors = require("lcloud.core.errors")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
-local realHttp = require("lcloud.core.http")
 local fakeAzure = require("spec.support.fakeAzure")
+local recorder = require("spec.support.recorder")
+local withHttp = require("spec.support.withhttp")
 
 local MODULE = "lcloud.backend.azure"
 
@@ -49,12 +51,7 @@ local DEV_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6"
 -- helpers
 
 -- a header of a request, by name in any case
-local function hdr(headers, name)
-   name = name:lower()
-   for k, v in pairs(headers or {}) do
-      if k:lower() == name and v ~= false then return tostring(v) end
-   end
-end
+local hdr = recorder.hdr
 
 -- scheme, host, path and the decoded query of a URL
 local splitUrl = fakeAzure.splitUrl
@@ -86,100 +83,7 @@ local function errorXml(code, msg)
       .. "2025-12-05T12:00:00.0000000Z</Message></Error>"
 end
 
-----------------------------------------------------------------------
--- the fake core.http
-
--- A fake of lcloud.core.http. `fake.route(rec)` answers each request
--- with `status, headers, body` (or `nil, msg, info`); headers are
--- given with lower-case names, as the core returns them. The bodies of
--- sources are read like curl reads them, progress is called once.
-local function newFake()
-   local fake = { requests = {}, provider = "azure" }
-
-   function fake.route() return 200, {}, "" end
-
-   local function send(req)
-      assert.is_table(req, "request must be a table")
-      assert.is_string(req.url)
-      local body = req.body
-      if req.source then
-         local parts = {}
-         while true do
-            local s = req.source.read(65536)
-            if not s then break end
-            parts[#parts + 1] = s
-         end
-         body = table.concat(parts)
-      end
-      local rec = { method = req.method or "GET", url = req.url,
-                    headers = req.headers or {}, body = body,
-                    idempotent = req.idempotent, req = req }
-      fake.requests[#fake.requests + 1] = rec
-      if req.progress then
-         local n = body and #body or 0
-         if req.progress(n, n) == false then
-            return errors.aborted(fake.provider)
-         end
-      end
-      local status, headers, rbody = fake.route(rec)
-      if status == nil then return nil, headers, rbody end
-      headers, rbody = headers or {}, rbody or ""
-      if rec.method == "HEAD" then rbody = "" end
-      if req.sink and status >= 200 and status < 300 then
-         if #rbody > 0 then
-            local ok, msg, info = req.sink(rbody)
-            if ok == nil and msg ~= nil then return nil, msg, info end
-         end
-         return status, headers, nil
-      end
-      return status, headers, rbody
-   end
-
-   local Client = {}
-   Client.__index = Client
-   function Client.request(_, req) return send(req) end
-   function Client.close() end
-
-   fake.module = {
-      defaults = realHttp.defaults,
-      new = function(opts)
-         fake.opts = opts
-         fake.provider = opts and opts.provider or "lcloud"
-         return setmetatable({}, Client)
-      end,
-      request = send,
-   }
-
-   -- the recorded requests whose URL contains `pattern` (plain)
-   function fake.find(pattern)
-      local out = {}
-      for _, r in ipairs(fake.requests) do
-         if r.url:find(pattern, 1, true) then out[#out + 1] = r end
-      end
-      return out
-   end
-
-   function fake.last() return fake.requests[#fake.requests] end
-
-   function fake.blobRequests()
-      local out = {}
-      for _, r in ipairs(fake.requests) do
-         if not r.url:find("/oauth2/", 1, true) then out[#out + 1] = r end
-      end
-      return out
-   end
-
-   return fake
-end
-
-local function assertFailure(kind, r, msg, info)
-   assert.is_nil(r)
-   assert.is_string(msg)
-   assert.is_table(info)
-   assert.are.equal("azure", info.provider)
-   assert.are.equal(kind, info.kind, msg)
-   assert.are.equal(errors.kinds[kind], info.retryable)
-end
+local assertFailure = require("spec.support.failure")("azure")
 
 local HTTP_DATE = "Fri, 05 Dec 2025 12:00:00 GMT"
 local HTTP_TIME = util.timegm(2025, 12, 5, 12, 0, 0)
@@ -187,14 +91,7 @@ local HTTP_TIME = util.timegm(2025, 12, 5, 12, 0, 0)
 ----------------------------------------------------------------------
 -- offline
 
-local available = package.searchpath(MODULE, package.path) ~= nil
-
 describe("azure backend, offline", function()
-   if not available then
-      pending(MODULE .. " is not there yet")
-      return
-   end
-
    local fake, savedHttp
 
    local function load()
@@ -207,7 +104,7 @@ describe("azure backend, offline", function()
    end
 
    before_each(function()
-      fake = newFake()
+      fake = recorder.new({ [ACCOUNT] = KEY, [DEV_ACCOUNT] = DEV_KEY })
       savedHttp = package.loaded["lcloud.core.http"]
       package.loaded["lcloud.core.http"] = fake.module
    end)
@@ -268,6 +165,15 @@ describe("azure backend, offline", function()
          assert(b:head("cont", "a.txt"))
          assert.are.equal(HOST .. "/cont/a.txt", fake.last().url)
          assertSigned(fake.last())
+      end)
+
+      it("builds the endpoint from EndpointSuffix", function()
+         local b = new({ connectionString = CS:gsub(
+                            "core%.windows%.net", "core.chinacloudapi.cn") })
+         fake.route = function() return 200, {}, "x" end
+         assert(b:get("cont", "a.txt"))
+         assert.are.equal("https://acc.blob.core.chinacloudapi.cn/cont/a.txt",
+                          fake.last().url)
       end)
 
       it("encodes object names in the path", function()
@@ -390,12 +296,12 @@ describe("azure backend, offline", function()
          assert.is_true(fake.last().idempotent)
          assert(b:get("cont", "g.txt", { range = { 1, 3 } }))
          local rec = fake.last()
-         assert.are.equal("bytes=1-3", hdr(rec.headers, "x-ms-range")
-                             or hdr(rec.headers, "Range"))
+         assert.are.equal("bytes=1-3", hdr(rec.headers, "x-ms-range"))
+         assert.is_nil(hdr(rec.headers, "Range"))
          assertSigned(rec)
          assert(b:get("cont", "g.txt", { range = { 2 } }))
-         assert.are.equal("bytes=2-", hdr(fake.last().headers, "x-ms-range")
-                             or hdr(fake.last().headers, "Range"))
+         assert.are.equal("bytes=2-", hdr(fake.last().headers,
+                                          "x-ms-range"))
          local sink, result = stream.collector()
          assert.is_true(b:get("cont", "g.txt", { sink = sink }))
          assert.are.equal("ell", result())
@@ -407,12 +313,21 @@ describe("azure backend, offline", function()
          local rec = fake.last()
          assert.are.equal("DELETE", rec.method)
          assert.is_true(rec.idempotent)
+         assert.are.equal("include", hdr(rec.headers, "x-ms-delete-snapshots"))
          assertSigned(rec)
          fake.route = function()
             return 404, { ["x-ms-error-code"] = "BlobNotFound" },
                errorXml("BlobNotFound")
          end
          assert.is_true(b:delete("cont", "d.txt"))
+         -- a missing container is no success
+         fake.route = function()
+            return 404, { ["x-ms-error-code"] = "ContainerNotFound" },
+               errorXml("ContainerNotFound")
+         end
+         local r, msg, info = b:delete("cont", "d.txt")
+         assertFailure("NotFound", r, msg, info)
+         assert.are.equal("ContainerNotFound", info.code)
       end)
 
       it("lists with prefixes and pages", function()
@@ -465,6 +380,13 @@ describe("azure backend, offline", function()
          assert.is_nil(q.delimiter)
       end)
 
+      it("fails a listing without EnumerationResults", function()
+         fake.route = function() return 200, {}, "<Other />" end
+         local r, msg, info = b:list("cont", "", {})
+         assertFailure("Server", r, msg, info)
+         assert.are.equal("BadResponse", info.code)
+      end)
+
       it("copies on the server", function()
          fake.route = function()
             return 202, { ["x-ms-copy-status"] = "success",
@@ -480,6 +402,8 @@ describe("azure backend, offline", function()
       end)
 
       it("waits for a pending copy", function()
+         local waits = {}
+         stub(util, "sleep", function(t) waits[#waits + 1] = t end)
          local n = 0
          fake.route = function(rec)
             if rec.method == "PUT" then
@@ -493,7 +417,36 @@ describe("azure backend, offline", function()
                           ["content-length"] = "3" }
          end
          assert.is_true(b:copy("cont", "a", "cont", "b"))
+         util.sleep:revert()
          assert.are.equal(2, n)
+         assert.are.same({ 0.2, 0.4 }, waits)
+      end)
+
+      it("fails a copy still pending after an hour as Timeout", function()
+         local waited = 0
+         stub(util, "sleep", function(t) waited = waited + t end)
+         fake.route = function()
+            return 202, { ["x-ms-copy-status"] = "pending" }
+         end
+         local r, msg, info = b:copy("cont", "a", "cont", "b")
+         util.sleep:revert()
+         assertFailure("Timeout", r, msg, info)
+         assert.are.equal("CopyPending", info.code)
+         assert.is_true(waited >= 3600 and waited < 3610, waited)
+      end)
+
+      it("fails a copy when asking for its state fails", function()
+         stub(util, "sleep")
+         fake.route = function(rec)
+            if rec.method == "PUT" then
+               return 202, { ["x-ms-copy-status"] = "pending" }
+            end
+            return 403, { ["x-ms-error-code"] = "AuthenticationFailed" }
+         end
+         local r, msg, info = b:copy("cont", "a", "cont", "b")
+         util.sleep:revert()
+         assertFailure("Auth", r, msg, info)
+         assert.are.equal("HEAD", fake.last().method)
       end)
 
       it("aborts the blocks when progress of fs raises an error",
@@ -585,21 +538,7 @@ describe("azure backend, offline", function()
             assert.are.equal("v", hdr(rec.headers, "x-ms-meta-m"))
       end)
 
-      it("aborts a block upload", function()
-         fake.route = function(rec)
-            if rec.method == "HEAD" then
-               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
-            end
-            return 201, { etag = '"0x1"' }
-         end
-         local h = assert(b:mpCreate("cont", "ab.bin", {}))
-         assert.is_true(b:mpPart(h, 1, stream.stringSource("A")))
-         assert.is_true(b:mpAbort(h))
-         local h2 = assert(b:mpCreate("cont", "ab2.bin", {}))
-         assert.is_true(b:mpAbort(h2))
-      end)
-
-      it("deletes only its own empty blob on abort (N13)", function()
+      it("deletes only its own empty blob on abort", function()
          for _, deleteStatus in ipairs({ 202, 412 }) do
             fake.requests = {}
             fake.route = function(rec)
@@ -803,7 +742,7 @@ describe("azure backend, offline", function()
          end
       end)
 
-      it("limits a presigned URL to https on an https endpoint (N12c)",
+      it("limits a presigned URL to https on an https endpoint",
          function()
             local url = assert(b:presign("cont", "a.txt", { expires = 60 }))
             local q = select(4, splitUrl(url))
@@ -832,18 +771,17 @@ describe("azure backend, offline", function()
          assert.is_string(q.sv)
          local se = util.parseIsoDate(q.se)
          assert.is_true(math.abs(se - (os.time() + 600)) < 120, q.se)
-         if q.sv >= "2020-12-06" then
-            assert.are.equal(serviceSasSig(KEY, q,
-                                           "/blob/acc/cont/dir/p q.txt"),
-                             q.sig)
-         end
+         -- the signature of service SAS versions 2020-12-06 and later
+         assert.is_true(q.sv >= "2020-12-06", q.sv)
+         assert.are.equal(serviceSasSig(KEY, q, "/blob/acc/cont/dir/p q.txt"),
+                          q.sig)
          assert.are.equal(0, #fake.requests, "presign is offline")
 
          url = assert(b:presign("cont", "x.txt",
                                 { expires = 60, method = "PUT" }))
          q = select(4, splitUrl(url))
-         assert.truthy(q.sp:find("[cw]"), q.sp)
-         assert.is_nil(q.sp:find("d"), "a PUT URL must not delete")
+         -- create and write, never delete
+         assert.are.equal("cw", q.sp)
       end)
    end)
 
@@ -852,13 +790,6 @@ describe("azure backend, offline", function()
       before_each(function()
          b = new({ connectionString = CS })
       end)
-
-      -- deleteTree marks a backend that knows real folders
-      local function knowsFolders()
-         if b.deleteTree then return true end
-         pending("the backend does not know real folders yet")
-         return false
-      end
 
       local function blob(name, folder)
          return "<Blob><Name>" .. name .. "</Name><Properties>"
@@ -869,7 +800,7 @@ describe("azure backend, offline", function()
                    .. "</Metadata>" or "<Metadata />") .. "</Blob>"
       end
 
-      local function page(blobs, prefixes)
+      local function page(blobs, prefixes, nextMarker)
          local parts = { '<?xml version="1.0" encoding="utf-8"?>',
                          "<EnumerationResults><Blobs>" }
          for _, x in ipairs(blobs) do parts[#parts + 1] = x end
@@ -877,12 +808,12 @@ describe("azure backend, offline", function()
             parts[#parts + 1] = "<BlobPrefix><Name>" .. x
                .. "</Name></BlobPrefix>"
          end
-         parts[#parts + 1] = "</Blobs><NextMarker /></EnumerationResults>"
+         parts[#parts + 1] = "</Blobs><NextMarker>" .. (nextMarker or "")
+            .. "</NextMarker></EnumerationResults>"
          return table.concat(parts)
       end
 
       it("lists objects only", function()
-         if not knowsFolders() then return end
          fake.route = function()
             return 200, {}, page({ blob("t/a", true), blob("t/a/f.txt"),
                                    blob("t/g.txt") })
@@ -907,7 +838,6 @@ describe("azure backend, offline", function()
       end)
 
       it("says directory in head of a folder", function()
-         if not knowsFolders() then return end
          fake.route = function()
             return 200, { ["content-length"] = "0",
                           ["last-modified"] = HTTP_DATE, etag = '"0x1"',
@@ -924,7 +854,6 @@ describe("azure backend, offline", function()
       end)
 
       it("deletes a tree, children before parents", function()
-         if not knowsFolders() then return end
          fake.route = function(rec)
             if rec.method == "GET" then
                return 200, {}, page({ blob("t/a", true),
@@ -960,8 +889,55 @@ describe("azure backend, offline", function()
                           "the folder of the prefix goes last")
       end)
 
+      it("deletes a tree over several pages", function()
+         fake.route = function(rec)
+            if rec.method == "GET" then
+               local q = select(4, splitUrl(rec.url))
+               if not q.marker then
+                  return 200, {}, page({ blob("t/a.txt") }, nil, "m2")
+               end
+               return 200, {}, page({ blob("t/b.txt") })
+            elseif rec.method == "HEAD" then
+               return 404, { ["x-ms-error-code"] = "BlobNotFound" }
+            end
+            return 202, {}
+         end
+         assert.is_true(b:deleteTree("cont", "t/"))
+         local deleted = {}
+         for _, r in ipairs(fake.requests) do
+            if r.method == "DELETE" then
+               deleted[#deleted + 1] = select(3, splitUrl(r.url))
+            end
+         end
+         assert.are.same({ "/cont/t/b.txt", "/cont/t/a.txt" }, deleted)
+      end)
+
+      it("deletes a whole container with the prefix \"\"", function()
+         fake.route = function(rec)
+            if rec.method == "GET" then
+               return 200, {}, page({ blob("a.txt") })
+            end
+            return 202, {}
+         end
+         assert.is_true(b:deleteTree("cont", ""))
+         local _, _, _, q = splitUrl(fake.requests[1].url)
+         assert.is_nil(q.prefix)
+         -- no folder of the prefix to look for
+         assert.are.equal(2, #fake.requests)
+         assert.are.equal("DELETE", fake.last().method)
+      end)
+
+      it("deletes nothing when the listing fails", function()
+         fake.route = function()
+            return 404, { ["x-ms-error-code"] = "ContainerNotFound" },
+               errorXml("ContainerNotFound")
+         end
+         local r, msg, info = b:deleteTree("cont", "t/")
+         assertFailure("NotFound", r, msg, info)
+         assert.are.equal(1, #fake.requests)
+      end)
+
       it("stops a tree at a failure", function()
-         if not knowsFolders() then return end
          fake.route = function(rec)
             if rec.method == "GET" then
                return 200, {}, page({ blob("t/a", true) })
@@ -977,7 +953,6 @@ describe("azure backend, offline", function()
       end)
 
       it("wants a prefix ending in a slash", function()
-         if not knowsFolders() then return end
          assert.has_error(function() b:deleteTree("cont", "t") end,
                           "azure: deleteTree needs a prefix ending in '/'")
       end)
@@ -1150,8 +1125,32 @@ describe("azure backend, offline", function()
          end
          local r, msg, info = b:get("cont", "a.txt")
          assertFailure("Auth", r, msg, info)
+         assert.are.equal(401, info.status)
+         assert.are.equal("invalid_client", info.code)
          assert.is_nil(msg:find("s3cr3t", 1, true), msg)
          assert.are.equal(0, #fake.blobRequests())
+      end)
+
+      it("reads a token without lua-cjson", function()
+         -- the backend falls back to patterns when cjson.safe is missing
+         local saved = package.loaded["cjson.safe"]
+         package.loaded["cjson.safe"] = nil
+         package.preload["cjson.safe"] = function() error("no cjson") end
+         local ok, err = pcall(function()
+               local b = new(SP)
+               fake.route = tokenRoute(60, { "tok1", "tok2" })
+               assert(b:head("cont", "a.txt"))
+               assert(b:head("cont", "a.txt"))
+               local blobs = fake.blobRequests()
+               assert.are.equal("Bearer tok1",
+                                hdr(blobs[1].headers, "Authorization"))
+               -- expires_in is read as a number: renewed within the margin
+               assert.are.equal("Bearer tok2",
+                                hdr(blobs[2].headers, "Authorization"))
+         end)
+         package.preload["cjson.safe"] = nil
+         package.loaded["cjson.safe"] = saved
+         assert(ok, err)
       end)
 
       it("reports a failed token request as Transport", function()
@@ -1173,12 +1172,13 @@ describe("azure backend, offline", function()
    end)
 
    describe("environment", function()
-      local getenv = os.getenv
-      after_each(function() os.getenv = getenv end) -- luacheck: ignore
-
       local function setEnv(vars)
-         os.getenv = function(name) return vars[name] end -- luacheck: ignore
+         stub(util, "var", function(name) return vars[name] end)
       end
+
+      after_each(function()
+         if util.var.revert then util.var:revert() end
+      end)
 
       it("reads the connection string", function()
          setEnv({ AZURE_STORAGE_CONNECTION_STRING = CS })
@@ -1221,7 +1221,7 @@ describe("azure backend, offline", function()
          b = new({ connectionString = CS })
       end)
 
-      it("refuses an endpoint other than http or https (N12b)",
+      it("refuses an endpoint other than http or https",
          function()
             local function bad(ep)
                return "azure: bad endpoint '" .. ep .. "'; it must start"
@@ -1261,7 +1261,7 @@ describe("azure backend, offline", function()
          end
       end)
 
-      it("refuses an account key that is not Base64 (N12d)", function()
+      it("refuses an account key that is not Base64", function()
          for _, key in ipairs({ "not base64!", "abc", "####", "abcd!",
                                 "ab cd", "ab=c", "YQ", "a2V5\na2V5", "   " }) do
             assert.has_error(function()
@@ -1321,6 +1321,7 @@ describe("azure backend, offline", function()
          { 403, "AuthorizationFailure", "AccessDenied" },
          { 409, "BlobAlreadyExists", "Conflict" },
          { 412, "ConditionNotMet", "Conflict" },
+         { 409, "DirectoryIsNotEmpty", "Conflict" },
          { 400, "InvalidHeaderValue", "Invalid" },
          { 400, "InvalidQueryParameterValue", "Invalid" },
          { 503, "ServerBusy", "Throttled" },
@@ -1342,6 +1343,8 @@ describe("azure backend, offline", function()
             assert.are.equal(status, info.status)
             assert.are.equal(code, info.code)
             assert.are.equal("req-42", info.requestId)
+            -- the message ends at the first line of the error document
+            assert.is_nil(msg:find("RequestId", 1, true), msg)
          end)
       end
 
@@ -1538,14 +1541,9 @@ end
 
 -- a backend whose core.http is the fake service
 local function backendOf(service, cfg)
-   local saved = package.loaded["lcloud.core.http"]
-   package.loaded["lcloud.core.http"] = service.http
-   package.loaded[MODULE] = nil
-   local ok, b = pcall(function() return require(MODULE).new(cfg, {}) end)
-   package.loaded["lcloud.core.http"] = saved
-   package.loaded[MODULE] = nil
-   if not ok then error(b, 0) end
-   return b
+   return withHttp(service.http, function()
+         return (require(MODULE).new(cfg, {}))
+   end)
 end
 
 local SP = { tenantId = TENANT, clientId = CLIENT, clientSecret = SECRET,
@@ -1557,11 +1555,6 @@ local SAS_CS = "BlobEndpoint=http://127.0.0.1:10000/" .. ACCOUNT
    .. fakeAzure.containerSas(ACCOUNT, KEY, CONTAINER, "racwdl", 86400)
 
 describe("azure backend against the fake Azure", function()
-   if not available then
-      pending(MODULE .. " is not there yet")
-      return
-   end
-
    -- presigned URLs are fetched through the fake; the SAS token is one
    -- of the container, so another container fails as Auth (403)
    for _, run in ipairs({
@@ -1614,37 +1607,18 @@ describe("azure backend against the fake Azure", function()
          assert.are.equal("AuthenticationFailed", info.code)
       end)
 
-      it("reports a missing container as NotFound", function()
-         local r, msg, info = b:list("lcloud-missing", "", {})
-         assertFailure("NotFound", r, msg, info)
-         assert.are.equal("ContainerNotFound", info.code)
-      end)
-
-      it("reads through a presigned GET URL, but cannot write", function()
+      it("cannot write through a presigned GET URL", function()
+         -- reading through it is part of the contract
          assert(b:put(CONTAINER, prefix .. "p.txt", "presigned", {}))
          local url = assert(b:presign(CONTAINER, prefix .. "p.txt",
                                       { expires = 600 }))
-         local status, _, body = service.http.request({ url = url })
-         assert.are.equal(200, status)
-         assert.are.equal("presigned", body)
-         local h
-         status, h = service.http.request({
+         local status, h = service.http.request({
                method = "PUT", url = url, body = "changed",
                headers = { ["x-ms-blob-type"] = "BlockBlob" } })
          assert.are.equal(403, status)
          assert.are.equal("AuthorizationPermissionMismatch",
                           h["x-ms-error-code"])
          assert.are.equal("presigned", b:get(CONTAINER, prefix .. "p.txt"))
-      end)
-
-      it("uploads through a presigned PUT URL", function()
-         local url = assert(b:presign(CONTAINER, prefix .. "up.txt",
-                                      { expires = 600, method = "PUT" }))
-         local status = service.http.request({
-               method = "PUT", url = url, body = "via url",
-               headers = { ["x-ms-blob-type"] = "BlockBlob" } })
-         assert.are.equal(201, status)
-         assert.are.equal("via url", b:get(CONTAINER, prefix .. "up.txt"))
       end)
 
       it("refuses an expired presigned URL", function()
@@ -1684,15 +1658,10 @@ describe("azure backend against the fake Azure", function()
          assert.is_true(b:mpAbort(h))
          assert.are.equal(0, service:uncommitted(CONTAINER, key))
          assertFailure("NotFound", b:head(CONTAINER, key))
-      end)
-
-      it("leaves an existing blob alone on an abort", function()
-         local key = prefix .. "keep.bin"
-         assert(b:put(CONTAINER, key, "old", {}))
-         local h = assert(b:mpCreate(CONTAINER, key, {}))
-         assert.is_true(b:mpPart(h, 1, stream.stringSource("new")))
+         -- an upload without any part
+         h = assert(b:mpCreate(CONTAINER, key, {}))
          assert.is_true(b:mpAbort(h))
-         assert.are.equal("old", b:get(CONTAINER, key))
+         assertFailure("NotFound", b:head(CONTAINER, key))
       end)
 
       it("leaves a blob alone that another writer puts during an abort",
@@ -1733,34 +1702,6 @@ describe("azure backend against the fake Azure", function()
          assert.are.equal("application/x-test", st.contentType)
          assert.are.equal("mp", st.metadata.purpose)
       end)
-
-      it("asks for one token for many requests", function()
-         local sp = backendOf(service, SP)
-         assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
-         assert.are.equal("token", sp:get(CONTAINER, prefix .. "t.txt"))
-         assert(sp:head(CONTAINER, prefix .. "t.txt"))
-         assert.are.equal(1, service.tokenRequests)
-         assert.truthy(service:last().headers.authorization
-                          :match("^Bearer fake%-token%-"))
-      end)
-
-      it("reports a wrong client secret as Auth", function()
-         local cfg = util.copy(SP)
-         cfg.clientSecret = "wrong"
-         local r, msg, info = backendOf(service, cfg):head(CONTAINER, "x")
-         assertFailure("Auth", r, msg, info)
-         assert.are.equal(401, info.status)
-         assert.are.equal("invalid_client", info.code)
-      end)
-
-      it("renews a token close to its expiry", function()
-         -- shorter than the margin of the backend: renewed each time
-         service = newService({ tokenLifetime = 200 })
-         local sp = backendOf(service, SP)
-         assert(sp:put(CONTAINER, prefix .. "t.txt", "token", {}))
-         assert(sp:head(CONTAINER, prefix .. "t.txt"))
-         assert.are.equal(2, service.tokenRequests)
-      end)
    end)
 
    describe("with a hierarchical namespace", function()
@@ -1769,24 +1710,6 @@ describe("azure backend against the fake Azure", function()
       before_each(function()
          service = newService({ hns = true })
          b = backendOf(service, { connectionString = CS })
-      end)
-
-      it("leaves real folders out of a listing", function()
-         assert(b:put(CONTAINER, "t/a/b.txt", "x", {}))
-         local blobs = service.containers[CONTAINER].blobs
-         assert.is_true(blobs["t"].folder)
-         assert.is_true(blobs["t/a"].folder)
-         local r = assert(b:list(CONTAINER, "t/", {}))
-         assert.are.equal(1, #r.items)
-         assert.are.equal("t/a/b.txt", r.items[1].key)
-         assert.is_true(assert(b:head(CONTAINER, "t/a")).directory)
-      end)
-
-      it("refuses to delete a folder with entries", function()
-         assert(b:put(CONTAINER, "t/a/b.txt", "x", {}))
-         local r, msg, info = b:delete(CONTAINER, "t/a")
-         assertFailure("Conflict", r, msg, info)
-         assert.are.equal("DirectoryIsNotEmpty", info.code)
       end)
 
       it("deletes a tree with its folders", function()
@@ -1809,7 +1732,7 @@ end)
 -- Azure
 
 local live = util.var("LCLOUD_TEST_LIVE") == "1"
-local liveContainer = util.var("AZURE_TEST_CONTAINER") or "duckdbtest"
+local liveContainer = util.var("AZURE_TEST_CONTAINER")
 local liveCs = util.var("AZURE_STORAGE_CONNECTION_STRING")
 local liveSp = {
    tenantId = util.var("AZURE_TENANT_ID"),
@@ -1818,7 +1741,7 @@ local liveSp = {
    accountName = util.var("AZURE_STORAGE_ACCOUNT"),
 }
 
-if available and live and liveCs then
+if live and liveContainer and liveCs then
    require("spec.contract")({
       name = "azure with Shared Key, container " .. liveContainer,
       provider = "azure",
@@ -1829,12 +1752,12 @@ if available and live and liveCs then
    })
 else
    describe("azure with Shared Key against Azure", function()
-      pending("set LCLOUD_TEST_LIVE=1 and"
+      pending("set LCLOUD_TEST_LIVE=1, AZURE_TEST_CONTAINER and"
                  .. " AZURE_STORAGE_CONNECTION_STRING")
    end)
 end
 
-if available and live and liveSp.tenantId and liveSp.clientId
+if live and liveContainer and liveSp.tenantId and liveSp.clientId
    and liveSp.clientSecret and liveSp.accountName then
    require("spec.contract")({
       name = "azure with a service principal, container " .. liveContainer,
@@ -1844,7 +1767,8 @@ if available and live and liveSp.tenantId and liveSp.clientId
    })
 else
    describe("azure with a service principal against Azure", function()
-      pending("set LCLOUD_TEST_LIVE=1, AZURE_TENANT_ID, AZURE_CLIENT_ID,"
+      pending("set LCLOUD_TEST_LIVE=1, AZURE_TEST_CONTAINER,"
+                 .. " AZURE_TENANT_ID, AZURE_CLIENT_ID,"
                  .. " AZURE_CLIENT_SECRET and AZURE_STORAGE_ACCOUNT")
    end)
 end

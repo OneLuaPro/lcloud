@@ -32,8 +32,8 @@ object is only read; <code>AWS_TEST_S3_BUCKET</code> names the bucket
 instead</td></tr>
 <tr><td><code>AZURE_TEST_CONTAINER</code>,
 <code>AZURE_TEST_BLOB</code></td>
-<td>the container (default <code>duckdbtest</code>) and an existing
-blob in it, only read</td></tr>
+<td>the container (required for Azure) and an existing blob in it,
+only read</td></tr>
 <tr><td><code>GCS_TEST_URL</code></td>
 <td><code>gs://bucket/object</code>, as
 <code>AWS_TEST_S3_URL</code></td></tr>
@@ -43,7 +43,9 @@ scripts</td></tr>
 </table>
 
 With `LCLOUD_TEST_LIVE=1` in the environment, `busted` runs the
-contract against the real accounts as well.
+contract against the real accounts as well. Each such run moves about
+11 MB to AWS and to GCS and 4 MiB per Azure login, so set the variable
+only for a live run, not in the window used for daily work.
 
 ## Live scripts
 

@@ -78,6 +78,19 @@ describe("lcloud.path", function()
 
    it("needs an fs object for I/O", function()
       local p = path.new(nil, "s3://b/x")
-      assert.has_error(function() p:exists() end, "this path has no fs object")
+      for name, fn in pairs({
+            exists = function() p:exists() end,
+            stat = function() p:stat() end,
+            ls = function() p:ls() end,
+            glob = function() p:glob("*") end,
+            read = function() p:read() end,
+            write = function() p:write("x") end,
+            uploadFrom = function() p:uploadFrom("f") end,
+            downloadTo = function() p:downloadTo("f") end,
+            copyTo = function() p:copyTo("s3://b/y") end,
+            rm = function() p:rm() end,
+            presign = function() p:presign() end }) do
+         assert.has_error(fn, "this path has no fs object", name)
+      end
    end)
 end)

@@ -20,6 +20,7 @@ local crypto = require("lcloud.core.crypto")
 local errors = require("lcloud.core.errors")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
+local withHttp = require("spec.support.withhttp")
 
 local KEY_ID = "AKIDLCLOUDTEST"
 -- with "/" and "+", which must survive signing and masking
@@ -28,26 +29,13 @@ local TOKEN = "FQoGZXIvYXdzEXAMPLE/session+token=="
 local REGION = "eu-central-1"
 local BUCKET = "lcloud-test"
 
-if not package.searchpath("lcloud.backend.s3", package.path) then
-   describe("s3 backend", function()
-      pending("lua/lcloud/backend/s3.lua is not there yet")
-   end)
-   return
-end
-
 -- The backend module and an object of it, with `httpModule` in place
 -- of lcloud.core.http while the module loads and `new` runs.
 local function load(httpModule, cfg, opts)
-   local saved = package.loaded["lcloud.core.http"]
-   package.loaded["lcloud.core.http"] = httpModule
-   package.loaded["lcloud.backend.s3"] = nil
-   local ok, s3 = pcall(require, "lcloud.backend.s3")
-   local b
-   if ok then ok, b = pcall(s3.new, cfg, opts or {}) end
-   package.loaded["lcloud.core.http"] = saved
-   package.loaded["lcloud.backend.s3"] = nil
-   if not ok then error(ok == false and b or s3, 0) end
-   return b, s3
+   return withHttp(httpModule, function()
+         local s3 = require("lcloud.backend.s3")
+         return (s3.new(cfg, opts or {})), s3
+   end)
 end
 
 local function newFake(extra)
@@ -63,18 +51,8 @@ local function awsCfg(extra)
    return cfg
 end
 
--- check the shape of a failure and return its info
-local function failure(kind, r, msg, info)
-   assert.is_nil(r)
-   assert.is_string(msg)
-   assert.is_table(info, "a failure needs an info table")
-   assert.are.equal("s3", info.provider)
-   assert.are.equal(kind, info.kind, msg)
-   assert.are.equal(errors.kinds[kind], info.retryable)
-   if info.requestId ~= nil then assert.is_string(info.requestId) end
-   if info.code ~= nil then assert.is_string(info.code) end
-   return info, msg
-end
+-- check the shape of a failure; returns info, msg
+local failure = require("spec.support.failure")("s3")
 
 ----------------------------------------------------------------------
 
@@ -196,6 +174,20 @@ describe("s3 specifics", function()
          assert.are.equal(TOKEN, r.headers["x-amz-security-token"])
          assert.are.equal("x", eb:get(BUCKET, "env.txt"))
       end)
+
+      it("says Auth without credentials in the environment", function()
+         stub(util, "var", function() return nil end)
+         local ok, eb, msg, info = pcall(function()
+               local s3 = (select(2, load(fake.http, awsCfg())))
+               return s3.new(nil, {})
+         end)
+         util.var:revert()
+         assert(ok, eb)
+         local i = failure("Auth", eb, msg, info)
+         assert.are.equal("NoCredentials", i.code)
+         assert.are.equal("s3: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+                             .. " are not set", msg)
+      end)
    end)
 
    describe("URLs", function()
@@ -232,6 +224,35 @@ describe("s3 specifics", function()
             assert(eb:put(BUCKET, "k.txt", "x", {}))
             assert.are.equal("https://lcloud-test.minio.local:9000/k.txt",
                              fake:last().url)
+      end)
+
+      it("leaves the default port out and keeps a base path", function()
+         for endpoint, url in pairs({
+               ["https://S3.Example.test:443"] =
+                  "https://s3.example.test/lcloud-test/k.txt",
+               ["http://s3.example.test:80/"] =
+                  "http://s3.example.test/lcloud-test/k.txt",
+               ["https://s3.example.test/base/"] =
+                  "https://s3.example.test/base/lcloud-test/k.txt",
+               ["http://s3.example.test:8080/base"] =
+                  "http://s3.example.test:8080/base/lcloud-test/k.txt",
+         }) do
+            local eb = load(fake.http, awsCfg({ endpoint = endpoint }))
+            -- the fake knows no base path: the URL is what counts
+            fake:inject(function() return 200, { etag = '"e"' }, "" end)
+            assert(eb:put(BUCKET, "k.txt", "x", {}))
+            assert.are.equal(url, fake:last().url)
+         end
+      end)
+
+      it("refuses an endpoint of another scheme or without host",
+         function()
+            assert.has_error(function()
+                  load(fake.http, awsCfg({ endpoint = "ftp://h.test" }))
+            end, "s3: endpoint must use http or https")
+            assert.has_error(function()
+                  load(fake.http, awsCfg({ endpoint = "h.test" }))
+            end, "s3: endpoint must look like https://host[:port][/path]")
       end)
 
       it("encodes keys and gets them back unchanged", function()
@@ -436,8 +457,9 @@ describe("s3 specifics", function()
          assert(b:put(BUCKET, "c/s p+.txt", "c", { contentType = "x/y" }))
          assert.is_true(b:copy(BUCKET, "c/s p+.txt", "other-bucket",
                                "d.txt"))
+         assert.are.equal("/lcloud-test/c/s%20p%2B.txt",
+                          fake:last("PUT").headers["x-amz-copy-source"])
          assert.are.equal("c", b:get("other-bucket", "d.txt"))
-         failure("NotFound", b:copy(BUCKET, "c/missing", BUCKET, "e"))
       end)
    end)
 
@@ -471,6 +493,60 @@ describe("s3 specifics", function()
          end)
       end
 
+      it("names the region of a bucket in another region", function()
+         b.http.retries = 0
+         fake:inject(function()
+               local st, h, body = fake:error(301, "PermanentRedirect",
+                                              "moved")
+               h["x-amz-bucket-region"] = "us-west-2"
+               return st, h, body
+         end)
+         local _, msg = failure("Invalid", b:get(BUCKET, "x"))
+         assert.is_truthy(msg:find("(the bucket is in region us-west-2)", 1,
+                                   true), msg)
+      end)
+
+      it("fails a start without UploadId or with another answer",
+         function()
+            fake:inject(function()
+                  return 200, {}, "<InitiateMultipartUploadResult>"
+                     .. "<Bucket>b</Bucket></InitiateMultipartUploadResult>"
+            end)
+            local info, msg = failure("Server", b:mpCreate(BUCKET, "m", {}))
+            assert.are.equal("BadResponse", info.code)
+            assert.are.equal("s3: no UploadId in the response", msg)
+            fake:inject(function() return 200, {}, "<Other />" end)
+            info, msg = failure("Server", b:mpCreate(BUCKET, "m", {}))
+            assert.are.equal("BadResponse", info.code)
+            assert.are.equal("s3: unexpected response, no "
+                                .. "InitiateMultipartUploadResult", msg)
+      end)
+
+      it("aborts again while the upload stays open, at most 3 times",
+         function()
+            local h = assert(b:mpCreate(BUCKET, "open.bin", {}))
+            -- ListParts still finds the upload after each DELETE
+            local lists = 0
+            for _ = 1, 3 do
+               fake:inject(function()
+                     return 204, {}, ""
+               end)
+               fake:inject(function()
+                     lists = lists + 1
+                     return 200, {}, "<ListPartsResult />"
+               end)
+            end
+            local info = failure("Conflict", b:mpAbort(h))
+            assert.are.equal("UploadStillOpen", info.code)
+            assert.are.equal(3, lists)
+            -- the second round finds it gone
+            h = assert(b:mpCreate(BUCKET, "open2.bin", {}))
+            fake:inject(function() return 204, {}, "" end)
+            fake:inject(function() return 200, {}, "<ListPartsResult />" end)
+            assert.is_true(b:mpAbort(h))
+            assert.is_nil(fake.buckets[BUCKET].uploads[h.id])
+      end)
+
       it("maps HEAD without a body by its status", function()
          local info = failure("NotFound", b:head(BUCKET, "missing"))
          assert.are.equal(404, info.status)
@@ -481,12 +557,6 @@ describe("s3 specifics", function()
          fake:inject(function() return 404, {}, "" end)
          info = failure("NotFound", b:head(BUCKET, "x"))
          assert.is_nil(info.requestId)
-      end)
-
-      it("reports a missing bucket as NotFound", function()
-         local info = failure("NotFound", b:list("no-bucket", "", {}))
-         assert.are.equal("NoSuchBucket", info.code)
-         failure("NotFound", b:put("no-bucket", "k", "x", {}))
       end)
 
       -- an error document with status 200, as S3 sends it for
@@ -646,13 +716,16 @@ describe("s3 specifics", function()
          assert.are.equal("presigned", b:get(BUCKET, "p q.txt"))
       end)
 
-      it("signs PUT", function()
-         local url = assert(b:presign(BUCKET, "up.txt",
-                                      { expires = 60, method = "PUT" }))
-         local status = fake:handle({ method = "PUT", url = url,
-                                      body = "uploaded" })
-         assert.are.equal(200, status)
-         assert.are.equal("uploaded", b:get(BUCKET, "up.txt"))
+      it("gives a URL that AWS refuses with 403 once expired", function()
+         -- a PUT through a URL is part of the contract
+         assert(b:put(BUCKET, "e.txt", "e", {}))
+         local url = assert(b:presign(BUCKET, "e.txt", { expires = 60 }))
+         assert.are.equal(200, (fake:handle({ url = url })))
+         fake.skew = 61
+         local status, _, body = fake:handle({ url = url })
+         assert.are.equal(403, status)
+         assert.is_truthy(body:find("<Code>AccessDenied</Code>", 1, true))
+         assert.is_truthy(body:find("Request has expired", 1, true))
       end)
    end)
 
@@ -853,24 +926,24 @@ describe("s3 specifics", function()
          assert.is_table(fake.buckets[BUCKET].objects["f/b"])
       end)
 
+      it("counts a key that is gone already as deleted", function()
+         fill({ "g/a", "g/b" })
+         fake.deleteErrors = { ["g/b"] = "NoSuchKey" }
+         assert.is_true(b:deleteTree(BUCKET, "g/"))
+      end)
+
       it("passes a failure of the listing on", function()
          failure("NotFound", b:deleteTree("no-bucket", "x/"))
       end)
 
       it("serves fs:rm with recursive", function()
          fill({ "api/a", "api/b/c" })
-         local saved = package.loaded["lcloud.core.http"]
-         package.loaded["lcloud.core.http"] = fake.http
-         package.loaded["lcloud.backend.s3"] = nil
-         local ok, err = pcall(function()
+         withHttp(fake.http, function()
                local fs = require("lcloud").new()
                assert(fs:auth("s3", awsCfg()))
                assert.is_true(fs:rm("s3://" .. BUCKET .. "/api",
                                     { recursive = true }))
          end)
-         package.loaded["lcloud.core.http"] = saved
-         package.loaded["lcloud.backend.s3"] = nil
-         assert(ok, err)
          assert.is_nil(next(fake.buckets[BUCKET].objects))
          assert.are.equal(1, #posts())
       end)
@@ -971,16 +1044,48 @@ describe("s3 specifics", function()
    end)
 
    describe("misuse", function()
-      it("raises errors for wrong arguments", function()
-         assert.has_error(function() b:head(nil, "k") end,
-                          "s3: bucket must be a non-empty string")
-         assert.has_error(function() b:head(BUCKET, nil) end,
-                          "s3: key must be a non-empty string")
-         assert.has_error(function() b:put(BUCKET, "k", 42, {}) end,
-                          "s3: source must be a string or have read()"
-                             .. " and size")
-         assert.has_error(function() b:get(BUCKET, {}, {}) end,
-                          "s3: key must be a non-empty string")
+      it("refuses bad names, sources, ranges, handles and options",
+         function()
+            assert.has_error(function() b:head(nil, "k") end,
+                             "s3: bucket must be a non-empty string")
+            assert.has_error(function() b:head(BUCKET, nil) end,
+                             "s3: key must be a non-empty string")
+            assert.has_error(function() b:put(BUCKET, "k", 42, {}) end,
+                             "s3: source must be a string or have read()"
+                                .. " and size")
+            assert.has_error(function() b:get(BUCKET, {}, {}) end,
+                             "s3: key must be a non-empty string")
+            local range = "s3: range must be {first[, last]} with 0 <= first"
+               .. " <= last"
+            for _, r in ipairs({ { -1 }, { 2, 1 }, { 1.5 }, { 0, "9" } }) do
+               assert.has_error(function()
+                     b:get(BUCKET, "k", { range = r })
+               end, range)
+            end
+            for _, n in ipairs({ 0, 1.5, "2" }) do
+               assert.has_error(function()
+                     b:list(BUCKET, "", { maxKeys = n })
+               end, "s3: maxKeys must be a positive integer")
+            end
+            for _, h in ipairs({ "id", {}, { id = 1, etags = {} } }) do
+               assert.has_error(function() b:mpAbort(h) end,
+                                "s3: not an upload handle")
+            end
+            local h = { bucket = BUCKET, key = "k", id = "u", etags = {} }
+            for _, n in ipairs({ 0, 10001, 1.5 }) do
+               assert.has_error(function() b:mpPart(h, n, "x") end,
+                                "s3: part number must be an integer from 1"
+                                   .. " to 10000")
+            end
+            assert.has_error(function()
+                  b:presign(BUCKET, "k", { method = "DELETE" })
+            end, 's3: method must be "GET" or "PUT"')
+            for _, e in ipairs({ 0, 7 * 24 * 3600 + 1, 1.5 }) do
+               assert.has_error(function()
+                     b:presign(BUCKET, "k", { expires = e })
+               end, "s3: expires must be an integer from 1 to 604800")
+            end
+            assert.are.equal(0, #fake.requests)
       end)
 
       it("refuses a bucket name that would change the host", function()

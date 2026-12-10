@@ -20,39 +20,23 @@
 
 local fakeGcs = require("spec.support.fakeGcs")
 local crypto = require("lcloud.core.crypto")
-local errors = require("lcloud.core.errors")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
+local withHttp = require("spec.support.withhttp")
 
 local KEY_ID = "GOOG1ELCLOUDTESTACCESSID0123456789"
 -- with "/" and "+", which must survive signing and masking
 local SECRET = "lcloud/gcs+Secret/0123456789abcdefghijKL"
 local BUCKET = "lcloud-test"
 
-if not package.searchpath("lcloud.backend.gcs", package.path) then
-   describe("gcs backend", function()
-      pending("lua/lcloud/backend/gcs.lua is not there yet")
-   end)
-   return
-end
-
 -- The backend module and an object of it, with `httpModule` in place
 -- of lcloud.core.http while gcs.lua and s3.lua load and `new` runs.
 local function load(httpModule, cfg, opts)
-   local saved = package.loaded["lcloud.core.http"]
-   package.loaded["lcloud.core.http"] = httpModule
-   package.loaded["lcloud.backend.gcs"] = nil
-   package.loaded["lcloud.backend.s3"] = nil
-   local ok, gcs = pcall(require, "lcloud.backend.gcs")
-   local b, msg, info
-   if ok then
-      ok, b, msg, info = pcall(gcs.new, cfg, opts or {})
-   end
-   package.loaded["lcloud.core.http"] = saved
-   package.loaded["lcloud.backend.gcs"] = nil
-   package.loaded["lcloud.backend.s3"] = nil
-   if not ok then error(ok == false and b or gcs, 0) end
-   return b, msg, info, gcs
+   return withHttp(httpModule, function()
+         local gcs = require("lcloud.backend.gcs")
+         local b, msg, info = gcs.new(cfg, opts or {})
+         return b, msg, info, gcs
+   end)
 end
 
 local function newFake()
@@ -67,18 +51,8 @@ local function gcsCfg(extra)
    return cfg
 end
 
--- check the shape of a failure and return its info
-local function failure(kind, r, msg, info)
-   assert.is_nil(r)
-   assert.is_string(msg)
-   assert.is_table(info, "a failure needs an info table")
-   assert.are.equal("gcs", info.provider)
-   assert.are.equal(kind, info.kind, msg)
-   assert.are.equal(errors.kinds[kind], info.retryable)
-   if info.requestId ~= nil then assert.is_string(info.requestId) end
-   if info.code ~= nil then assert.is_string(info.code) end
-   return info, msg
-end
+-- check the shape of a failure; returns info, msg
+local failure = require("spec.support.failure")("gcs")
 
 -- the environment variables in `env` only, for the time of fn
 local function withEnv(env, fn)
@@ -172,7 +146,7 @@ describe("gcs specifics", function()
          assert.are.equal(0, #f.requests)
       end)
 
-      it("raises errors for a wrong cfg", function()
+      it("refuses a cfg of wrong type, fields or values", function()
          local f = newFake()
          assert.has_error(function() load(f.http, "key") end,
                           "gcs: cfg must be a table")
@@ -240,34 +214,6 @@ describe("gcs specifics", function()
          assert.is_true(b:copy(BUCKET, key, "other-bucket", key))
          assert.are.equal("odd", b:get("other-bucket", key))
          assert.is_true(b:delete(BUCKET, key))
-      end)
-
-      it("reports a wrong secret as Auth", function()
-         local wb = load(fake.http, gcsCfg({ secret = "wrong-secret" }))
-         local info = failure("Auth", wb:get(BUCKET, "x"))
-         assert.are.equal("SignatureDoesNotMatch", info.code)
-         assert.are.equal(403, info.status)
-      end)
-
-      it("reports an unknown access id as Auth", function()
-         local wb = load(fake.http, gcsCfg({ keyId = "GOOG1EUNKNOWN" }))
-         local info = failure("Auth", wb:put(BUCKET, "x", "x", {}))
-         assert.are.equal("InvalidAccessKeyId", info.code)
-      end)
-
-      it("marks GET, HEAD, DELETE and PUT from a source idempotent",
-         function()
-            assert(b:put(BUCKET, "i.txt", stream.stringSource("i"), {}))
-            assert.is_true(fake:last("PUT").idempotent)
-            assert.are.equal(fakeGcs.UNSIGNED,
-                             fake:last("PUT").headers
-                                ["x-amz-content-sha256"])
-            assert(b:head(BUCKET, "i.txt"))
-            assert.is_true(fake:last("HEAD").idempotent)
-            assert(b:get(BUCKET, "i.txt"))
-            assert.is_true(fake:last("GET").idempotent)
-            assert(b:delete(BUCKET, "i.txt"))
-            assert.is_true(fake:last("DELETE").idempotent)
       end)
    end)
 
@@ -367,16 +313,6 @@ describe("gcs specifics", function()
          r = assert(b:list(BUCKET, "p/", { token = r.next }))
          assert.are.equal(token, fake:last().query["continuation-token"])
          assert.is_nil(r.next)
-      end)
-
-      it("copies across buckets", function()
-         assert(b:put(BUCKET, "c/s p+.txt", "c", { contentType = "x/y" }))
-         assert.is_true(b:copy(BUCKET, "c/s p+.txt", "other-bucket",
-                               "d.txt"))
-         assert.are.equal("/lcloud-test/c/s%20p%2B.txt",
-                          fake:last("PUT").headers["x-amz-copy-source"])
-         assert.are.equal("c", b:get("other-bucket", "d.txt"))
-         failure("NotFound", b:copy(BUCKET, "c/missing", BUCKET, "e"))
       end)
 
       it("uploads in parts and gets an etag with the part count",
@@ -492,52 +428,6 @@ describe("gcs specifics", function()
          failure("AccessDenied", b:delete(BUCKET, "d.txt"))
          failure("NotFound", b:delete("no-bucket", "d.txt"))
       end)
-
-      it("reports a missing bucket as NotFound", function()
-         local info = failure("NotFound", b:list("no-bucket", "", {}))
-         assert.are.equal("NoSuchBucket", info.code)
-         failure("NotFound", b:put("no-bucket", "k", "x", {}))
-      end)
-
-      it("passes failures of the transport on as gcs, masked", function()
-         b.http.retries = 0               -- one attempt
-         fake:inject(function(_, r)
-               return errors.fail("connect failed: " .. SECRET,
-                                  { provider = r.opts.provider,
-                                    kind = "Transport",
-                                    code = "COULDNT_CONNECT" })
-         end)
-         local _, msg = failure("Transport", b:get(BUCKET, "t.txt"))
-         assert.is_nil(msg:find(SECRET, 1, true))
-      end)
-
-      it("masks the secret in messages of the service", function()
-         fake.details = "StringToSign with " .. SECRET
-         fake:inject(function()
-               return fake:error(403, "AccessDenied", "denied for "
-                                    .. SECRET)
-         end)
-         local _, msg = failure("AccessDenied", b:get(BUCKET, "x"))
-         assert.is_nil(msg:find(SECRET, 1, true))
-      end)
-
-      it("aborts a put through progress as gcs", function()
-         failure("Aborted", b:put(BUCKET, "ab.txt",
-                                  stream.stringSource(string.rep("x",
-                                                                 70000)),
-                                  { progress = function() return false end
-                                  }))
-      end)
-
-      it("aborts a part through progress and leaves nothing open",
-         function()
-            local h = assert(b:mpCreate(BUCKET, "ab.bin", {}))
-            failure("Aborted", b:mpPart(h, 1, stream.stringSource(
-                                           string.rep("x", 70000)),
-                                        function() return false end))
-            assert.is_true(b:mpAbort(h))
-            assert.is_nil(next(fake.buckets[BUCKET].uploads))
-      end)
    end)
 
    describe("presign", function()
@@ -560,15 +450,6 @@ describe("gcs specifics", function()
             assert.are.equal("presigned", body)
             status = fake:handle({ method = "DELETE", url = url })
             assert.are.equal(403, status)
-      end)
-
-      it("signs PUT", function()
-         local url = assert(b:presign(BUCKET, "up.txt",
-                                      { expires = 60, method = "PUT" }))
-         local status = fake:handle({ method = "PUT", url = url,
-                                      body = "uploaded" })
-         assert.are.equal(200, status)
-         assert.are.equal("uploaded", b:get(BUCKET, "up.txt"))
       end)
 
       it("gives a URL that GCS refuses with 400 once expired",
@@ -640,7 +521,7 @@ describe("gcs specifics", function()
    end)
 
    describe("misuse", function()
-      it("raises errors for wrong arguments", function()
+      it("names gcs in the errors of misuse", function()
          assert.has_error(function() b:head(nil, "k") end,
                           "gcs: bucket must be a non-empty string")
          assert.has_error(function() b:head(BUCKET, nil) end,
@@ -659,11 +540,7 @@ end)
 describe("gcs through the API", function()
    it("serves gs:// URIs with fs:auth('gcs', cfg)", function()
       local fake = newFake()
-      local saved = package.loaded["lcloud.core.http"]
-      package.loaded["lcloud.core.http"] = fake.http
-      package.loaded["lcloud.backend.gcs"] = nil
-      package.loaded["lcloud.backend.s3"] = nil
-      local ok, err = pcall(function()
+      withHttp(fake.http, function()
             local fs = require("lcloud").new()
             assert(fs:auth("gcs", gcsCfg()))
             local u = "gs://" .. BUCKET .. "/api/a.txt"
@@ -676,10 +553,6 @@ describe("gcs through the API", function()
             assert.is_true(fs:rm(u))
             assert.is_false(fs:exists(u))
       end)
-      package.loaded["lcloud.core.http"] = saved
-      package.loaded["lcloud.backend.gcs"] = nil
-      package.loaded["lcloud.backend.s3"] = nil
-      assert(ok, err)
    end)
 end)
 

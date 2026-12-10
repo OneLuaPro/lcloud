@@ -101,8 +101,17 @@ function M.new(cfg)
          out["x-goog-metageneration"] = "1"
          out["x-goog-stored-content-encoding"] = "identity"
          out["x-goog-storage-class"] = "STANDARD"
-         out["x-goog-hash"] = "crc32c=n03x6A==, md5="
-            .. crypto.base64(crypto.random(16))
+         -- the MD5 of a simple object is its ETag; a composite object
+         -- has none (the CRC32C is a fixed stand-in)
+         out["x-goog-hash"] = "crc32c=n03x6A=="
+         local hex = out["etag"]:match('^"?(%x+)"?$')
+         if hex and #hex == 32 then
+            local raw = hex:gsub("%x%x", function(x)
+                                    return string.char(tonumber(x, 16))
+            end)
+            out["x-goog-hash"] = out["x-goog-hash"] .. ", md5="
+               .. crypto.base64(raw)
+         end
          if status == 200 then
             out["x-goog-stored-content-length"] = out["content-length"]
          end
@@ -120,20 +129,17 @@ function M.new(cfg)
       return status, out, body
    end
 
-   -- an expired presigned URL is 400 ExpiredToken at GCS (AWS: 403)
+   -- an expired presigned URL is 400 ExpiredToken at GCS (AWS: 403
+   -- AccessDenied)
    local checkPresigned = f.checkPresigned
    function f.checkPresigned(self, req, host, path, query)
-      local bad = checkPresigned(self, req, host, path, query)
-      if bad then return bad end
-      local d = query["X-Amz-Date"]
-      local t = util.timegm(tonumber(d:sub(1, 4)), tonumber(d:sub(5, 6)),
-                            tonumber(d:sub(7, 8)), tonumber(d:sub(10, 11)),
-                            tonumber(d:sub(12, 13)),
-                            tonumber(d:sub(14, 15)))
+      local d = query["X-Amz-Date"] or ""
       local expires = tonumber(query["X-Amz-Expires"])
-      if os.time() + self.skew > t + expires then
+      if d:match("^%d+T%d+Z$") and expires
+         and self:now() > self:timeOf(d) + expires then
          return { 400, "ExpiredToken", "Invalid argument." }
       end
+      return checkPresigned(self, req, host, path, query)
    end
 
    -- DELETE of a missing object is 404 at GCS

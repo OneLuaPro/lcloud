@@ -39,8 +39,7 @@ Azure Blob Storage
   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
   AZURE_STORAGE_ACCOUNT             a service principal with the role
                                     "Storage Blob Data Contributor"
-  AZURE_TEST_CONTAINER              the test container (default
-                                    duckdbtest)
+  AZURE_TEST_CONTAINER              the test container (required)
   AZURE_TEST_BLOB                   an existing blob in it, only read
 
 Google Cloud Storage

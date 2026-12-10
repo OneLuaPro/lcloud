@@ -10,6 +10,8 @@
 --   /flaky/ID/N      503 with Retry-After: 0 for the first N requests
 --                    of ID, then 200 with the request body
 --   /stall           promises 10 bytes, sends 3, then nothing
+--   /twice           200 with the header X-Multi twice
+--   /interim         100 Continue with a header, then 200
 --   /quit            200, then the server stops
 
 local uv = require("luv")
@@ -66,6 +68,11 @@ local function handle(client, head, body)
          respond(client, 200, body, "X-Attempts: " .. counters[id]
                     .. "\r\n", isHead)
       end
+   elseif target == "/twice" then
+      respond(client, 200, "two", "X-Multi: a\r\nX-Multi: b\r\n", isHead)
+   elseif target == "/interim" then
+      client:write("HTTP/1.1 100 Continue\r\nX-Interim: yes\r\n\r\n")
+      respond(client, 201, "final", "X-Final: yes\r\n", isHead)
    elseif target == "/stall" then
       client:write("HTTP/1.1 200 X\r\nContent-Length: 10\r\n\r\n123")
       stalled[#stalled + 1] = client

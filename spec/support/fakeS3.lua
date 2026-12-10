@@ -35,6 +35,22 @@ M.UNSIGNED = "UNSIGNED-PAYLOAD"
 ----------------------------------------------------------------------
 -- reference SigV4, independent of the backend
 
+-- Percent-encoding of the fake itself, so that a fault in the encoding
+-- of lcloud.core.util does not hit the backend and the fake alike:
+-- everything except A-Z a-z 0-9 - . _ ~ and the characters of `keep`.
+local function pct(s, keep)
+   return (tostring(s):gsub("[^A-Za-z0-9%-%._~" .. (keep or "") .. "]",
+                            function(c)
+                               return string.format("%%%02X", c:byte())
+   end))
+end
+
+local function unpct(s)
+   return (s:gsub("%%(%x%x)", function(h)
+                     return string.char(tonumber(h, 16))
+   end))
+end
+
 local function trim(s)
    return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " "))
 end
@@ -49,11 +65,17 @@ end
 
 --- The canonical query string of a table of decoded values.
 function M.canonicalQuery(query, without)
-   local q = {}
-   for k, v in pairs(query) do
-      if k ~= without then q[k] = v end
+   local names = {}
+   for k in pairs(query) do
+      if k ~= without then names[#names + 1] = k end
    end
-   return util.queryString(q)
+   table.sort(names)
+   local parts = {}
+   for _, k in ipairs(names) do
+      local v = query[k]
+      parts[#parts + 1] = pct(k) .. "=" .. pct(v == true and "" or v)
+   end
+   return table.concat(parts, "&")
 end
 
 --- The signature of a request.
@@ -92,7 +114,7 @@ local function parseQuery(qs)
    local q = {}
    for part in (qs or ""):gmatch("[^&]+") do
       local k, v = part:match("^([^=]*)=?(.*)$")
-      q[util.uriDecode(k)] = util.uriDecode(v)
+      q[unpct(k)] = unpct(v)
    end
    return q
 end
@@ -187,6 +209,16 @@ function Fake:now()
    return os.time() + (self.skew or 0)
 end
 
+-- the time of an X-Amz-Date such as 20251205T120000Z
+function Fake:timeOf(amzDate) -- luacheck: ignore self
+   return util.timegm(tonumber(amzDate:sub(1, 4)),
+                      tonumber(amzDate:sub(5, 6)),
+                      tonumber(amzDate:sub(7, 8)),
+                      tonumber(amzDate:sub(10, 11)),
+                      tonumber(amzDate:sub(12, 13)),
+                      tonumber(amzDate:sub(14, 15)))
+end
+
 -- which bucket and key a request names, and how
 function Fake:locate(host, path)
    local h = host:gsub(":%d+$", "")
@@ -203,7 +235,7 @@ function Fake:locate(host, path)
       style = "path"
       bucket, keyPath = path:match("^/([^/]*)/?(.*)$")
    end
-   return bucket and util.uriDecode(bucket), util.uriDecode(keyPath or ""),
+   return bucket and unpct(bucket), unpct(keyPath or ""),
       style
 end
 
@@ -283,13 +315,7 @@ function Fake:checkHeaders(req, host, path, query, body)
                   .. " calculated does not match the signature you"
                   .. " provided. Check your key and signing method." }
    end
-   local t = util.timegm(tonumber(amzDate:sub(1, 4)),
-                         tonumber(amzDate:sub(5, 6)),
-                         tonumber(amzDate:sub(7, 8)),
-                         tonumber(amzDate:sub(10, 11)),
-                         tonumber(amzDate:sub(12, 13)),
-                         tonumber(amzDate:sub(14, 15)))
-   if math.abs(t - os.time()) > 900 then
+   if math.abs(self:timeOf(amzDate) - os.time()) > 900 then
       return { 403, "RequestTimeTooSkewed", "The difference between the"
                   .. " request time and the current time is too large." }
    end
@@ -316,6 +342,9 @@ function Fake:checkPresigned(req, host, path, query)
    if not expires or expires < 1 or expires > 604800 then
       return { 400, "AuthorizationQueryParametersError",
                "X-Amz-Expires must be between 1 and 604800" }
+   end
+   if self:now() > self:timeOf(amzDate) + expires then
+      return { 403, "AccessDenied", "Request has expired" }
    end
    if self.sessionToken
       and query["X-Amz-Security-Token"] ~= self.sessionToken then
@@ -399,7 +428,7 @@ function Fake:listObjects(bucket, q)
                            "The continuation token provided is"
                               .. " incorrect")
       end
-      after = util.uriDecode(after)
+      after = unpct(after)
    end
    after = after or q["start-after"]
    local keys = {}
@@ -422,7 +451,10 @@ function Fake:listObjects(bucket, q)
          entries[#entries + 1] = { key = k }
       end
    end
-   local function enc(s) return encode and util.uriEncode(s, true) or s end
+   -- as S3 and GCS do it (measured): a space as "+", "+" as "%2B"
+   local function enc(s)
+      return encode and (pct(s, "/ "):gsub(" ", "+")) or s
+   end
    local out, count, last = {}, 0, nil
    local truncated = false
    for _, e in ipairs(entries) do
@@ -461,7 +493,7 @@ function Fake:listObjects(bucket, q)
    if truncated then
       -- an opaque token with characters that need encoding
       kids[#kids + 1] = xml.node("NextContinuationToken",
-                                 "tok/" .. util.uriEncode(last) .. "=")
+                                 "tok/" .. pct(last) .. "=")
    end
    for _, n in ipairs(out) do kids[#kids + 1] = n end
    return self:ok(200, { ["content-type"] = "application/xml" },
@@ -566,7 +598,12 @@ function Fake:route(r, req, body)
       local src = headerOf(headers, "x-amz-copy-source")
       local data, ctype, meta
       if src then
-         local sb, sk = util.uriDecode(src):match("^/?([^/]+)/(.*)$")
+         -- S3 wants the source URL-encoded
+         if src:find("[^A-Za-z0-9%-%._~/%%]") then
+            return self:error(400, "InvalidArgument", "Invalid copy source"
+                                 .. " encoding")
+         end
+         local sb, sk = unpct(src):match("^/?([^/]+)/(.*)$")
          local from = self.buckets[sb or ""]
          if not from then
             return self:error(404, "NoSuchBucket", "The specified bucket"

@@ -34,19 +34,11 @@ local setup, teardown = busted.setup, busted.teardown
 local crypto = require("lcloud.core.crypto")
 local http = require("lcloud.core.http")
 local stream = require("lcloud.core.stream")
-local errors = require("lcloud.core.errors")
+local failureOf = require("spec.support.failure")
 
 -- check the shape of a failure
 local function assertFailure(provider, kind, r, msg, info)
-   assert.is_nil(r)
-   assert.is_string(msg)
-   assert.is_table(info, "a failure needs an info table")
-   assert.are.equal(provider, info.provider)
-   assert.are.equal(kind, info.kind, msg)
-   assert.is_boolean(info.retryable)
-   assert.are.equal(errors.kinds[kind], info.retryable)
-   if info.status ~= nil then assert.is_number(info.status) end
-   if info.code ~= nil then assert.is_string(info.code) end
+   failureOf(provider)(kind, r, msg, info)
 end
 
 local function assertEtag(etag)
@@ -197,10 +189,15 @@ return function(cfg)
          assertFailure(provider, "NotFound", b:head(bucket, k("d.txt")))
       end)
 
-      it("lists with pages and prefixes", function()
+      -- five objects below l/, two of them one level deeper
+      local function fillListing()
          for _, n in ipairs({ "l/a", "l/b", "l/c", "l/d/e", "l/d/f" }) do
             assert(b:put(bucket, k(n), n, {}))
          end
+      end
+
+      it("lists with a delimiter, in pages", function()
+         fillListing()
          local items, prefixes, pages, token = {}, {}, 0, nil
          repeat
             local r = assert(b:list(bucket, k("l/"),
@@ -225,7 +222,10 @@ return function(cfg)
          assert.are.same({ k("l/a"), k("l/b"), k("l/c") }, items)
          assert.are.same({ k("l/d/") }, prefixes)
          assert.is_true(pages >= 2, "maxKeys = 2 must give pages")
+      end)
 
+      it("lists without a delimiter, also in pages", function()
+         fillListing()
          local r = assert(b:list(bucket, k("l/"), {}))
          assert.are.equal(5, #r.items)
          assert.are.equal(0, #r.prefixes)
@@ -234,8 +234,7 @@ return function(cfg)
          assert.are.same({}, r.items)
          assert.is_nil(r.next)
 
-         -- pages without a delimiter
-         items, pages, token = {}, 0, nil
+         local items, pages, token = {}, 0, nil
          repeat
             r = assert(b:list(bucket, k("l/"), { maxKeys = 2,
                                                   token = token }))

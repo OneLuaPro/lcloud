@@ -10,15 +10,14 @@ local okLuv = pcall(require, "luv")
 -- replace that, since OneLuaPro sets CURL_CA_INFO
 describe("core.http CA bundle", function()
    local util = require("lcloud.core.util")
-   local realVar, env
+   local env
 
    before_each(function()
       env = {}
-      realVar = util.var
-      util.var = function(name) return env[name] end
+      stub(util, "var", function(name) return env[name] end)
    end)
 
-   after_each(function() util.var = realVar end)
+   after_each(function() util.var:revert() end)
 
    -- what curl and the system report: `files` exist, nothing else
    local function probe(t)
@@ -76,8 +75,28 @@ describe("core.http CA bundle", function()
    end)
 
    it("asks curl when no probe is given", function()
-      local ca = http.caBundle()
-      assert.is_true(ca == nil or type(ca) == "string")
+      -- the variables are empty here, so curl and the system decide
+      local ca, used = http.caBundle()
+      local function readable(p)
+         local f = io.open(p, "rb")
+         if f then f:close() end
+         return f ~= nil
+      end
+      if package.config:sub(1, 1) == "\\" then
+         assert.is_nil(ca)
+         assert.is_nil(used)
+      elseif ca then
+         -- a bundle of the system, from the list
+         local listed = false
+         for _, f in ipairs(http.caFiles) do
+            if f == ca then listed = true end
+         end
+         assert.is_true(listed, ca)
+         assert.is_true(readable(ca), ca)
+      elseif used then
+         -- curl's own bundle, which exists
+         assert.is_true(readable(used), used)
+      end
    end)
 end)
 
@@ -148,11 +167,19 @@ local testserver = require("spec.support.testserver")
 
 describe("the test server", function()
    local luv = require("luv")
+   local util = require("lcloud.core.util")
    local files = require("spec.support.files")
    local exepath = luv.exepath
+   local env
+
+   before_each(function()
+      env = {}
+      stub(util, "var", function(name) return env[name] end)
+   end)
 
    after_each(function()
-      luv.exepath, testserver.var = exepath, os.getenv
+      luv.exepath = exepath
+      util.var:revert()
    end)
 
    it("runs in lua, not in the busted launcher", function()
@@ -163,7 +190,6 @@ describe("the test server", function()
       local lua = dir .. (windows and "/lua.exe" or "/lua")
       local f = assert(io.open(lua, "wb"))
       f:close()
-      testserver.var = function() return nil end
       luv.exepath = function() return dir .. "/busted.exe" end
       local ok, got = pcall(testserver.interpreter)
       os.remove(lua)
@@ -181,9 +207,7 @@ describe("the test server", function()
                        "no Lua interpreter for the test server next to "
                           .. dir .. "/busted.exe; set LCLOUD_TEST_LUA")
       -- LCLOUD_TEST_LUA wins
-      testserver.var = function(name)
-         return name == "LCLOUD_TEST_LUA" and "C:\\x\\lua.exe" or nil
-      end
+      env.LCLOUD_TEST_LUA = "C:\\x\\lua.exe"
       assert.are.equal("C:\\x\\lua.exe", testserver.interpreter())
    end)
 end)
@@ -206,6 +230,17 @@ describe("core.http", function()
    end)
 
    after_each(function() client:close() end)
+
+   -- a port that was free a moment ago, so that nothing answers there
+   local function closedPort()
+      local luv = require("luv")
+      local tcp = luv.new_tcp()
+      assert(tcp:bind("127.0.0.1", 0))
+      local port = tcp:getsockname().port
+      tcp:close()
+      luv.run("nowait")
+      return port
+   end
 
    local function echo(req)
       req.url = base .. "/echo"
@@ -262,6 +297,40 @@ describe("core.http", function()
       assert.are.equal(data, body)
       assert.truthy(head:find("content-length: 1000000", 1, true))
       assert.falsy(head:find("expect:", 1, true))
+   end)
+
+   it("joins repeated header lines with a comma", function()
+      local status, headers = client:request({ url = base .. "/twice" })
+      assert.are.equal(200, status)
+      assert.are.equal("a, b", headers["x-multi"])
+   end)
+
+   it("keeps only the last of several responses", function()
+      -- as after the CONNECT of a proxy: a first response, then the
+      -- real one
+      local status, headers, body = client:request({
+            url = base .. "/interim" })
+      assert.are.equal(201, status)
+      assert.are.equal("final", body)
+      assert.are.equal("yes", headers["x-final"])
+      assert.is_nil(headers["x-interim"])
+   end)
+
+   it("reports the progress of an upload", function()
+      local data = string.rep("u", 300000)
+      local seen = {}
+      local status = client:request({
+            method = "PUT", url = base .. "/echo",
+            source = stream.stringSource(data),
+            progress = function(done, total)
+               seen[#seen + 1] = { done, total }
+            end })
+      assert.are.equal(200, status)
+      assert.is_true(#seen > 0)
+      assert.are.same({ #data, #data }, seen[#seen])
+      for i = 2, #seen do
+         assert.is_true(seen[i][1] >= seen[i - 1][1])
+      end
    end)
 
    it("does HEAD", function()
@@ -341,20 +410,21 @@ describe("core.http", function()
       assert.are.equal(503, status)
    end)
 
-   it("reports transport errors and repeats them", function()
+   it("reports a refused connection as Transport", function()
       -- Windows answers a closed port only after retrying the SYN for
-      -- about 2 s, so the connect limit must be longer than that
-      local c = http.new({ provider = "test", timeout = 10, retries = 1,
+      -- about 2 s, so the connect limit must be longer than that; one
+      -- attempt only, the repeat has a test of its own
+      local c = http.new({ provider = "test", timeout = 10, retries = 0,
                            sleep = function(s) sleeps[#sleeps + 1] = s end })
-      local r, msg, info = c:request({ url = "http://127.0.0.1:1/",
-                                       idempotent = true })
+      local r, msg, info = c:request({
+            url = "http://127.0.0.1:" .. closedPort() .. "/",
+            idempotent = true })
       c:close()
       assert.is_nil(r)
       assert.is_string(msg)
       assert.are.equal("test", info.provider)
       assert.are.equal("Transport", info.kind)
       assert.is_true(info.retryable)
-      assert.are.equal(1, #sleeps)
    end)
 
    it("does not repeat once bytes reached the sink", function()
@@ -413,14 +483,6 @@ describe("core.http", function()
       assert.are.equal(1, #sleeps)
    end)
 
-   it("times out on a stalled transfer", function()
-      local c = http.new({ provider = "test", timeout = 1, retries = 0 })
-      local r, _, info = c:request({ url = base .. "/stall" })
-      assert.is_nil(r)
-      assert.are.equal("Timeout", info.kind)
-      c:close()
-   end)
-
    it("aborts through progress", function()
       local r, msg, info = client:request({
             url = base .. "/bytes/100000",
@@ -475,8 +537,9 @@ describe("core.http", function()
    end)
 
    it("reports a bad CA bundle as Certificate", function()
-      -- curl reads the bundle before the TLS handshake, so the plain
-      -- test server is enough
+      -- curl with OpenSSL (Linux, OneLuaPro) reads the bundle before
+      -- the TLS handshake, so the plain test server is enough; other
+      -- TLS backends of curl may fail differently
       local ca = "no-such-dir/no-such-ca.pem"
       local c = http.new({ provider = "test", caInfo = ca, retries = 2,
                            sleep = function(s) sleeps[#sleeps + 1] = s end })

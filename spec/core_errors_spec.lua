@@ -40,8 +40,17 @@ describe("core.errors", function()
       assert.are.equal("Throttled", errors.kindOfStatus(503))
       assert.are.equal("Server", errors.kindOfStatus(500))
       assert.are.equal("Invalid", errors.kindOfStatus(400))
-      assert.is_true(errors.isRetryableStatus(503))
-      assert.is_false(errors.isRetryableStatus(404))
+      assert.are.equal("Conflict", errors.kindOfStatus(409))
+      assert.are.equal("Throttled", errors.kindOfStatus(429))
+      assert.are.equal("Timeout", errors.kindOfStatus(408))
+      assert.are.equal("Timeout", errors.kindOfStatus(504))
+      assert.are.equal("Server", errors.kindOfStatus(502))
+      for _, s in ipairs({ 408, 429, 500, 502, 503, 504 }) do
+         assert.is_true(errors.isRetryableStatus(s), s)
+      end
+      for _, s in ipairs({ 200, 400, 401, 403, 404, 409, 412, 501 }) do
+         assert.is_false(errors.isRetryableStatus(s), s)
+      end
    end)
 
    it("maps curl errors", function()
@@ -64,6 +73,30 @@ describe("core.errors", function()
       assert.are.equal("Certificate", info.kind)
       assert.are.equal("PEER_FAILED_VERIFICATION", info.code)
       assert.is_false(info.retryable)
+   end)
+
+   it("maps the error objects of Lua-cURLv3 and more names", function()
+      local err = { name = function() return "OPERATION_TIMEDOUT" end,
+                    msg = function() return "Timeout was reached" end }
+      local r, msg, info = errors.fromCurl(err, "s3")
+      assert.is_nil(r)
+      assert.are.equal("Timeout was reached", msg)
+      assert.are.equal("Timeout", info.kind)
+      assert.are.equal("OPERATION_TIMEDOUT", info.code)
+      -- a failed write into the sink is not repeated
+      info = select(3, errors.fromCurl(
+         "[CURL-EASY][WRITE_ERROR] Failed writing (23)", "s3"))
+      assert.are.equal("Transport", info.kind)
+      assert.is_false(info.retryable)
+      info = select(3, errors.fromCurl(
+         "[CURL-EASY][URL_MALFORMAT] bad URL (3)", "s3"))
+      assert.are.equal("Invalid", info.kind)
+      assert.is_false(info.retryable)
+      -- an unknown name or none at all: Transport, repeated
+      info = select(3, errors.fromCurl("something odd", "s3"))
+      assert.are.equal("Transport", info.kind)
+      assert.is_nil(info.code)
+      assert.is_true(info.retryable)
    end)
 
    it("maps every certificate error of curl to Certificate", function()
@@ -97,5 +130,31 @@ describe("core.errors", function()
                        m:mask("Authorization: Bearer eyJ0eXAi.abc-def"))
       assert.are.equal("SharedKey acc:***",
                        m:mask("SharedKey acc:Z80W8dVcapiwoeM62C+/="))
+   end)
+
+   it("masks a secret that contains another one whole", function()
+      local m = errors.newMasker()
+      -- added short first: the longer one must still go as a whole
+      m:add("token")
+      m:add("session-token-value")
+      assert.are.equal("a *** and a ***",
+                       m:mask("a session-token-value and a token"))
+      assert.are.equal("******", m:mask("tokentoken"))
+   end)
+
+   it("masks secrets that overlap in the text as one", function()
+      for _, order in ipairs({ { "abcdefgh", "efghijkl" },
+                               { "efghijkl", "abcdefgh" } }) do
+         local m = errors.newMasker()
+         m:add(order[1])
+         m:add(order[2])
+         assert.are.equal("x *** y", m:mask("x abcdefghijkl y"))
+         assert.are.equal("*** and ***",
+                          m:mask("abcdefgh and efghijkl"))
+      end
+      -- a secret that overlaps itself
+      local m = errors.newMasker()
+      m:add("aaaa")
+      assert.are.equal("<***>", m:mask("<aaaaaa>"))
    end)
 end)

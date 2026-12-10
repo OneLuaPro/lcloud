@@ -15,9 +15,16 @@ describe("core.util", function()
       -- signatures must not change with the locale
       local s3 = require("lcloud.backend.s3")
       local old = os.setlocale()
-      for _, l in ipairs({ "de_DE.ISO-8859-1", "German_Germany.1252",
-                           "" }) do
-         if os.setlocale(l) then break end
+      local set
+      for _, l in ipairs({ "de_DE.ISO-8859-1", "de_DE.iso88591",
+                           "German_Germany.1252" }) do
+         set = os.setlocale(l)
+         if set then break end
+      end
+      if not set then
+         -- in the C locale the test would prove nothing
+         pending("no single-byte locale such as de_DE.ISO-8859-1")
+         return
       end
       local ok, err = pcall(function()
             for c = 128, 255 do
@@ -66,7 +73,9 @@ describe("core.util", function()
       local a = util.tmpName()
       math.randomseed(1)
       local b = util.tmpName()
-      math.randomseed(os.time())
+      -- a fresh random seed again (Lua 5.4 and later), not one that
+      -- repeats within a second
+      math.randomseed()
       assert.are_not.equal(a, b)
       assert.is_truthy(a:find("lcloud%-%d+%-%x+%.tmp$"), a)
    end)
@@ -97,6 +106,17 @@ describe("core.util", function()
       assert.are.equal(t, util.parseIsoDate("2025-12-05T13:00:00+01:00"))
       assert.is_nil(util.parseIsoDate("yesterday"))
       assert.is_nil(util.parseHttpDate("soon"))
+      -- RFC 850 and asctime-like forms, two-digit years
+      assert.are.equal(t, util.parseHttpDate("Friday, 05-Dec-25 12:00:00"
+                                                .. " GMT"))
+      assert.are.equal(util.timegm(1999, 12, 5, 12, 0, 0),
+                       util.parseHttpDate("Sunday, 05-Dec-99 12:00:00 GMT"))
+      assert.is_nil(util.parseHttpDate("Fri, 05 Foo 2025 12:00:00 GMT"))
+      -- offsets west of UTC, without a colon; garbage at the end
+      assert.are.equal(t, util.parseIsoDate("2025-12-05T07:00:00-05:00"))
+      assert.are.equal(t, util.parseIsoDate("2025-12-05T07:00:00-0500"))
+      assert.is_nil(util.parseIsoDate("2025-12-05T12:00:00Zjunk"))
+      assert.is_nil(util.parseIsoDate("2025-12-05T12:00:00+1"))
    end)
 
    it("agrees with os.time for UTC dates", function()
@@ -111,12 +131,23 @@ describe("core.util", function()
    it("has a clock and sleeps", function()
       local t0 = util.now()
       util.sleep(0.05)
-      assert.is_true(util.now() >= t0)
+      local slept = util.now() - t0
+      assert.is_true(slept >= 0.04, slept)
+      t0 = util.now()
       util.sleep(0)
+      util.sleep(-1)
+      assert.is_true(util.now() - t0 < 0.04)
    end)
 
-   it("reads the environment", function()
-      assert.is_nil(util.var("LCLOUD_SURELY_UNSET_VARIABLE"))
+   it("reads the environment, an empty value as unset", function()
+      local env = { SET = "value", EMPTY = "" }
+      local getenv = stub(os, "getenv", function(name) return env[name] end)
+      local set, empty, unset = util.var("SET"), util.var("EMPTY"),
+         util.var("UNSET")
+      getenv:revert()
+      assert.are.equal("value", set)
+      assert.is_nil(empty)
+      assert.is_nil(unset)
    end)
 
    describe("temporary files", function()
@@ -124,21 +155,20 @@ describe("core.util", function()
       -- in TMPDIR with mode 0600
       local windows = package.config:sub(1, 1) == "\\"
       local okLuv, luv = pcall(require, "luv")
-      local realVar, env, dir
+      local env, dir
 
       before_each(function()
          env = {}
-         realVar = util.var
-         util.var = function(name) return env[name] end
          if okLuv then
-            dir = assert(luv.fs_mkdtemp(
-                            (realVar("TEMP") or realVar("TMPDIR")
-                                or "/tmp") .. "/lcloud-spec-XXXXXX"))
+            -- the temporary directory of the system, by its own rules
+            dir = assert(luv.fs_mkdtemp(luv.os_tmpdir()
+                                           .. "/lcloud-spec-XXXXXX"))
          end
+         stub(util, "var", function(name) return env[name] end)
       end)
 
       after_each(function()
-         util.var = realVar
+         util.var:revert()
          if dir then
             for name in luv.fs_scandir_next, luv.fs_scandir(dir) do
                os.remove(dir .. "/" .. name)

@@ -137,7 +137,7 @@ end
 --- A masker hides secrets in messages.
 -- Backends add every key, token and secret they hold; `mask` replaces
 -- them, and also anything that looks like a signature in a URL or
--- header, by `***`.
+-- header, by `***`. Secrets that overlap in the text go as one.
 -- @treturn tab with `add(secret)` and `mask(text)`
 function M.newMasker()
    local secrets = {}
@@ -146,17 +146,34 @@ function M.newMasker()
    function m.add(_, s)
       if type(s) == "string" and #s >= 4 then
          secrets[#secrets + 1] = s
-         table.sort(secrets, function(a, b) return #a > #b end)
       end
    end
 
    function m.mask(_, text)
       text = tostring(text)
+      -- find every place of every secret in the original text first,
+      -- so that no secret can hide a part of another one
+      local spans = {}
       for _, s in ipairs(secrets) do
-         local out, pos = {}, 1
+         local pos = 1
          while true do
             local a, b = text:find(s, pos, true)
             if not a then break end
+            spans[#spans + 1] = { a, b }
+            pos = a + 1
+         end
+      end
+      if #spans > 0 then
+         table.sort(spans, function(x, y) return x[1] < y[1] end)
+         local out, pos, i = {}, 1, 1
+         while i <= #spans do
+            local a, b = spans[i][1], spans[i][2]
+            i = i + 1
+            -- join all spans that overlap this one
+            while i <= #spans and spans[i][1] <= b do
+               if spans[i][2] > b then b = spans[i][2] end
+               i = i + 1
+            end
             out[#out + 1] = text:sub(pos, a - 1)
             out[#out + 1] = "***"
             pos = b + 1

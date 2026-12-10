@@ -295,7 +295,28 @@ function Backend:mpComplete(h)
       return self:fail("NotFound", "NoSuchUpload", "no such upload", 404)
    end
    self.store.uploads[h] = nil
-   return self:store1(h.bucket, h.key, table.concat(h.parts), h.opts)
+   -- the parts in order of their numbers, which may have gaps; all but
+   -- the last need minPart bytes, as with S3
+   local numbers = {}
+   for n in pairs(h.parts) do numbers[#numbers + 1] = n end
+   table.sort(numbers)
+   local datas, digests = {}, {}
+   for i, n in ipairs(numbers) do
+      local part = h.parts[n]
+      if i < #numbers and #part < self.limits.minPart then
+         return self:fail("Invalid", "EntityTooSmall", "part " .. n
+                             .. " is smaller than minPart", 400)
+      end
+      datas[i], digests[i] = part, crypto.md5(part)
+   end
+   local r, msg, info = self:store1(h.bucket, h.key, table.concat(datas),
+                                    h.opts)
+   if not r then return nil, msg, info end
+   -- the ETag of a multipart object, as S3 makes it
+   r.etag = crypto.hex(crypto.md5(table.concat(digests))) .. "-"
+      .. #numbers
+   self.store.buckets[h.bucket][h.key].etag = r.etag
+   return r
 end
 
 function Backend:mpAbort(h)

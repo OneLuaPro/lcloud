@@ -9,6 +9,7 @@
 -- @module spec.support.testserver
 
 local luv = require("luv")
+local util = require("lcloud.core.util")
 
 local M = {}
 
@@ -16,9 +17,6 @@ local windows = package.config:sub(1, 1) == "\\"
 
 -- the directory of this file, so that the tests may start anywhere
 local here = debug.getinfo(1, "S").source:match("^@(.*)[/\\]") or "."
-
--- reads the environment; the tests replace it
-M.var = os.getenv
 
 local function exists(path)
    local f = io.open(path, "rb")
@@ -29,8 +27,8 @@ end
 --- The Lua interpreter for the server.
 -- @treturn string the path
 function M.interpreter()
-   local set = M.var("LCLOUD_TEST_LUA")
-   if set and set ~= "" then return set end
+   local set = util.var("LCLOUD_TEST_LUA")
+   if set then return set end
    local exe = assert(luv.exepath())
    local dir, name = exe:match("^(.-)([^/\\]+)$")
    if name:lower():find("^lua") then return exe end

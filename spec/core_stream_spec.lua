@@ -12,9 +12,12 @@ local function readAll(src, n)
    return table.concat(out)
 end
 
-local tmpName = require("spec.support.files").tmpFile
+local files = require("spec.support.files")
+local tmpName = files.tmpFile
 
 describe("core.stream", function()
+   after_each(files.removeAll)
+
    it("reads a string source, rewinds and digests", function()
       local src = stream.stringSource("hello world", "sha256")
       assert.are.equal(11, src.size)
@@ -61,6 +64,25 @@ describe("core.stream", function()
                           "offset beyond the end of " .. path)
          assert.has_error(function() stream.fileSource(path, 5, 6) end,
                           "size beyond the end of " .. path)
+      end)
+
+      it("says when the file got shorter meanwhile", function()
+         local src = assert(stream.fileSource(path, 0, 10))
+         local f = assert(io.open(path, "wb"))
+         f:write("0123")
+         f:close()
+         assert.are.equal("0123", src.read(100))
+         local r, msg = src.read(100)
+         assert.is_nil(r)
+         assert.are.equal(path .. ": file shorter than expected", msg)
+      end)
+
+      it("says when the file is gone at the first read", function()
+         local src = assert(stream.fileSource(path))
+         os.remove(path)
+         local r, msg = src.read(4)
+         assert.is_nil(r)
+         assert.is_string(msg)
       end)
 
       it("writes through a file sink", function()
@@ -150,6 +172,30 @@ describe("core.stream", function()
       assert.are.equal("local", info.provider)
       assert.are.equal("AccessDenied", info.kind)
       assert.are.equal("WriteError", info.code)
+   end)
+
+   it("reports a file sink whose close fails", function()
+      local realOpen = io.open
+      -- luacheck: push ignore 122
+      io.open = function()
+         return { write = function() return true end,
+                  close = function() return nil, "No space left" end }
+      end
+      local ok, sink, close = pcall(stream.fileSink, "any.bin")
+      io.open = realOpen
+      -- luacheck: pop
+      assert(ok, sink)
+      sink("data")
+      local r, msg = close()
+      assert.is_nil(r)
+      assert.are.equal("No space left", msg)
+   end)
+
+   it("has no size for a directory", function()
+      -- Windows does not open it; elsewhere it opens, but reading fails
+      local size, msg = stream.fileSize(".")
+      assert.is_nil(size)
+      assert.is_string(msg)
    end)
 
    it("collects with a limit", function()
