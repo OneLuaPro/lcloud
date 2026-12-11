@@ -44,22 +44,38 @@ scripts</td></tr>
 
 With `LCLOUD_TEST_LIVE=1` in the environment, `busted` runs the
 contract against the real accounts as well. Each such run moves about
-11 MB to AWS and to GCS and 4 MiB per Azure login, so set the variable
-only for a live run, not in the window used for daily work.
+10 MiB up and 5 MiB down for AWS and for GCS and about 2 MiB up and
+1 MiB down per Azure login, so set the variable only for a live run,
+not in the window used for daily work, and clear it afterwards
+(`set LCLOUD_TEST_LIVE=` in cmd).
 
 ## Live scripts
 
 `tests/live/s3.lua`, `azure.lua` and `gcs.lua` test one provider
-scenario by scenario. They need argparse, keep their objects below
-`lcloud_live/<random>/` and remove them at the end. The header of each
-script lists its scenarios and how much data they move; a large file
-is uploaded only on request.
+scenario by scenario. They check only what the contract does not, so
+a full live check needs both: `busted` with `LCLOUD_TEST_LIVE=1` and
+the three scripts. The scripts need argparse, keep their objects
+below `lcloud_live/<random>/` and remove them at the end; `--keep`
+leaves them in place. The header of each script lists its scenarios
+and how much data they move: a default run moves about 14 MiB up and
+9 MiB down for S3 and GCS (one file of 9 MiB goes up and down in
+parts) and about 4 MiB each way for Azure. The scenario `large`
+(`--size-mb`, default 100 MiB) runs only when named.
 
 ```
 lua tests/live/s3.lua --scenario names
 lua tests/live/azure.lua
 lua tests/live/gcs.lua --scenario large --size-mb 64
 ```
+
+On Windows, give `lua.exe` and `busted.exe` of OneLuaPro with their
+full path when they are not on `PATH`, e.g.
+`C:\path\to\OneLuaPro\bin\lua.exe tests\live\s3.lua`.
+
+A script ends with the counts of its checks and an exit code: 0 when
+all checks passed, 1 when a check failed or no scenario ran a check,
+2 for an unknown scenario or a missing required variable (with a line
+`set ...` on stderr).
 
 ## Examples
 

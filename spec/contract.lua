@@ -26,6 +26,11 @@
 -- container), `uploads` (true for S3 and GCS: after an abort and at
 -- the end, no multipart upload may be open below the prefix; the end
 -- aborts what it finds and fails).
+--
+-- At the end, the objects below the prefix are removed, and the run
+-- fails if any is left. With the default prefix on an account with a
+-- hierarchical namespace (Azure), the parent folder `lcloud_contract`
+-- goes too, when it is empty.
 -- @module spec.contract
 
 local busted = require("busted")
@@ -85,9 +90,10 @@ return function(cfg)
       teardown(function()
          if not b then return end
          -- open uploads cost money; abort them first, fail below
-         local open, omsg
+         -- found and left, or nil and a message if the listing fails
+         local open, left
          if cfg.uploads then
-            open, omsg = uploads.abortAll(b, bucket, prefix)
+            open, left = uploads.abortAll(b, bucket, prefix)
          end
          -- real folders (Azure HNS) only go with deleteTree
          if not (b.deleteTree and b:deleteTree(bucket, prefix)) then
@@ -101,10 +107,25 @@ return function(cfg)
                token = r.next
             until not token
          end
-         if cfg.uploads then
-            assert.are.equal(0, open, "multipart uploads left open below "
-                                .. prefix .. ": " .. tostring(open or omsg))
+         -- a real folder above the default prefix (Azure HNS) goes once
+         -- it is empty; a parallel run keeps it, which is fine
+         if not cfg.prefix and b.deleteFolder then
+            b:deleteFolder(bucket, "lcloud_contract")
          end
+         if cfg.uploads then
+            local why
+            if open then
+               why = string.format("%d found, %s left", open, tostring(left))
+            else
+               why = "cannot list them: " .. tostring(left)
+            end
+            assert.are.equal(0, open, string.format(
+                                "multipart uploads open below %s: %s",
+                                prefix, why))
+         end
+         local rest, lmsg = b:list(bucket, prefix, {})
+         assert(rest, "cannot list what is left: " .. tostring(lmsg))
+         assert.are.equal(0, #rest.items, "objects left below " .. prefix)
       end)
 
       it("has limits", function()
@@ -137,6 +158,16 @@ return function(cfg)
          assert.is_table(st.metadata)
          assert.are.same({ purpose = "contract", run = prefix }, st.metadata)
          assert.are.equal(text, b:get(bucket, k("a.txt")))
+      end)
+
+      it("puts and reads an empty object", function()
+         local r = assert(b:put(bucket, k("empty"), "", {}))
+         assertEtag(r.etag)
+         assert.are.equal(0, assert(b:head(bucket, k("empty"))).size)
+         assert.are.equal("", b:get(bucket, k("empty")))
+         local sink, result = stream.collector()
+         assert.is_true(b:get(bucket, k("empty"), { sink = sink }))
+         assert.are.equal("", result())
       end)
 
       it("overwrites an object", function()

@@ -18,15 +18,18 @@
 -- environment), `missing()` (lines "set ..." for missing required
 -- variables), `wrongSecret`, `unknownKeyId`, `expired(live, status,
 -- headers, body)` (checks the answer to an expired URL), and
--- optionally `errors(ctx)` (more steps of the scenario errors) and
--- `extra` (a list of scenarios `{ after = name, name = ..., help = ...,
--- fn = function(ctx) }`).
+-- optionally `errors(ctx)` (more steps of the scenario errors),
+-- `info(ctx)` (more lines [INFO] after setup) and `extra` (a list of
+-- scenarios `{ after = name, name = ..., help = ..., fn =
+-- function(ctx) }`).
 -- `ctx` holds `live`, `b` (the backend), `bucket`, `prefix`, `k(name)`
 -- (the key below the prefix), `uri(name)` and `backend(override,
 -- opts)`.
 -- Both services bill the parts of an unfinished multipart upload, so
 -- the end of the run checks that none is open below the prefix, also
--- with --keep, and aborts what it finds.
+-- with --keep, and aborts what it finds. That check is the one of the
+-- contract: spec/support/uploads.lua, which the scripts load from the
+-- repository as they load lcloud.
 -- The function runs the test and ends the process.
 
 local lcloud = require("lcloud")
@@ -39,6 +42,8 @@ local support = require("tests.live.support")
 
 return function(p)
    local live = support.new(p)
+   local proxy = util.var("LCLOUD_TEST_PROXY")
+   live:secret(support.proxyPassword(proxy))
    local bucket, prefix = p.bucket, live.prefix
    local ctx = { live = live, bucket = bucket, prefix = prefix }
 
@@ -83,7 +88,7 @@ return function(p)
                  tostring(st.etag))
       live:check("modification in UTC seconds, in the past",
                  type(st.modification) == "number"
-                    and st.modification <= os.time() + 300,
+                    and st.modification <= os.time() + live.clockSlack,
                  tostring(st.modification))
       live:info(string.format("size %d, modified %s UTC, type %s", st.size,
                               os.date("!%Y-%m-%d %H:%M:%S",
@@ -173,7 +178,7 @@ return function(p)
                      b:head(bucket, copy))
    end)
 
-   scenario("errors", "wrong secret and key id; codes of NotFound",
+   scenario("errors", "wrong credentials, no proxy, no CA; NotFound",
             function()
       local b = ctx.b
       local ok, inf
@@ -181,6 +186,8 @@ return function(p)
       ok, inf = live:checkKind("wrong secret: Auth", "Auth",
                                wrong:get(bucket, k("none")))
       if ok then live:info("code " .. tostring(inf.code)) end
+      live:check("Auth is not retryable", inf and inf.retryable == false,
+                 inf and tostring(inf.retryable))
       local _, _, hinfo = wrong:head(bucket, k("none"))
       live:check("wrong secret, HEAD: status 403",
                  hinfo and hinfo.status == 403, hinfo and hinfo.status)
@@ -194,6 +201,31 @@ return function(p)
                     and ginfo.code == "NoSuchKey"
                     and type(ginfo.requestId) == "string",
                  live:describe(gmsg, ginfo))
+
+      -- failures of the transport, without any request reaching the
+      -- service
+      local bad = ctx.backend(nil, { proxy = "http://127.0.0.1:9",
+                                     retries = 0, timeout = 5 })
+      inf = select(2, live:checkKind("a proxy that is not there:"
+                                        .. " Transport", "Transport",
+                                     bad:head(bucket, k("none"))))
+      live:check("Transport is retryable", inf and inf.retryable == true,
+                 inf and tostring(inf.retryable))
+      if tostring(p.cfg().endpoint):match("^http://") then
+         live:skip("an empty CA bundle: not with an http endpoint")
+      else
+         local ca = live:tmpFile()
+         live:writeFile(ca, "")
+         local untrusting = ctx.backend(nil, { caInfo = ca, retries = 0,
+                                               timeout = 10 })
+         ok, inf = live:checkKind("an empty CA bundle: Certificate",
+                                  "Certificate",
+                                  untrusting:head(bucket, k("none")))
+         if ok then live:info("code " .. tostring(inf.code)) end
+         live:check("Certificate is not retryable",
+                    inf and inf.retryable == false,
+                    inf and tostring(inf.retryable))
+      end
       if p.errors then p.errors(ctx) end
    end)
 
@@ -215,8 +247,9 @@ return function(p)
          live:check("the object is still there",
                     b:get(bucket, k("p.txt")) == "presigned")
       end
-      local short = b:presign(bucket, k("p.txt"), { expires = 1,
-                                                    method = "GET" })
+      local short = live:checkOk("presigned GET for 1 s",
+                                 b:presign(bucket, k("p.txt"),
+                                           { expires = 1, method = "GET" }))
       if short then
          live:info("waiting 3 s for the URL to expire")
          util.sleep(3)
@@ -253,6 +286,19 @@ return function(p)
                  live:readFile(local2) == "uploaded from a file\n")
       live:check("fs:copy",
                  fs:copy(uri("api/w.txt"), uri("api/c.txt")) == true)
+
+      -- an empty file: no body to sign, Content-Length 0
+      local empty = live:tmpFile()
+      live:writeFile(empty, "")
+      live:check("fs:upload of an empty file",
+                 fs:upload(empty, uri("api/big/empty")) == true)
+      local est = fs:stat(uri("api/big/empty"))
+      live:check("fs:stat of the empty object: size 0",
+                 est and est.size == 0, est and est.size)
+      live:check("fs:read of the empty object",
+                 fs:read(uri("api/big/empty")) == "")
+      live:check("fs:rm of the empty object",
+                 fs:rm(uri("api/big/empty")) == true)
 
       -- 9 MiB: two parts of the default chunk size of 8 MiB
       local big, back = live:tmpFile(), live:tmpFile()
@@ -380,7 +426,6 @@ return function(p)
 
    scenario("proxy", "put, get, delete through LCLOUD_TEST_PROXY",
             function()
-      local proxy = util.var("LCLOUD_TEST_PROXY")
       if not proxy then
          live:skip("LCLOUD_TEST_PROXY not set")
          return
@@ -394,10 +439,6 @@ return function(p)
                  pb:get(bucket, k("proxy.txt")) == "via proxy")
       live:check("delete through the proxy",
                  pb:delete(bucket, k("proxy.txt")) == true)
-      local bad = ctx.backend(nil, { proxy = "http://127.0.0.1:9",
-                                     retries = 0, timeout = 5 })
-      live:checkKind("a proxy that is not there: Transport", "Transport",
-                     bad:head(bucket, k("proxy.txt")))
    end)
 
    scenario("large", "--size-mb MiB up and down", function()
@@ -445,13 +486,17 @@ return function(p)
             return false
          end
          live:info("bucket " .. bucket .. ", objects below " .. prefix)
+         if p.info then p.info(ctx) end
       end,
       cleanup = function(keep)
          local b = ctx.b
          -- open uploads are no test objects to look at, and they cost
-         local open, omsg, oinf = uploads.abortAll(b, bucket, prefix)
+         local open, still, oinf = uploads.abortAll(b, bucket, prefix)
          live:check("no multipart upload left open below " .. prefix,
-                    open == 0, open or live:describe(omsg, oinf))
+                    open == 0, open and string.format(
+                       "%d found, %s left after aborting", open,
+                       tostring(still))
+                       or live:describe(still, oinf))
          if keep then return end
          local left, token = 0, nil
          repeat

@@ -21,7 +21,7 @@
 --   with the account key of AZURE_STORAGE_CONNECTION_STRING and with
 --   the service principal of AZURE_TENANT_ID, AZURE_CLIENT_ID,
 --   AZURE_CLIENT_SECRET and AZURE_STORAGE_ACCOUNT, each where it is
---   set. Each run moves about 4 MiB up and 2 MiB down and removes its
+--   set. Each run moves about 2 MiB up and 1 MiB down and removes its
 --   objects below lcloud_contract/<random>/. tests/live/azure.lua tests
 --   more cases.
 

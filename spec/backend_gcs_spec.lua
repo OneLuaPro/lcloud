@@ -14,8 +14,8 @@
 --
 -- Against GCS, only with LCLOUD_TEST_LIVE=1: the contract against the
 -- bucket of GCS_TEST_URL (gs://<bucket>/<object>), with
--- GCS_HMAC_ACCESS_ID and GCS_HMAC_SECRET. It moves about 11 MB up and
--- 5 MB down (about 40 write operations) and removes its objects below
+-- GCS_HMAC_ACCESS_ID and GCS_HMAC_SECRET. It moves about 10 MiB up and
+-- 5 MiB down (about 40 write operations) and removes its objects below
 -- lcloud_contract/<random>/.
 
 local fakeGcs = require("spec.support.fakeGcs")

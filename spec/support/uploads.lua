@@ -33,15 +33,19 @@ function M.list(b, bucket, prefix)
    return out
 end
 
---- Abort every open upload below `prefix`.
+--- Abort every open upload below `prefix`, then look again.
 -- @treturn int how many were open, or `nil, msg, info`
+-- @treturn int how many are still open after the aborts (0 when none
+-- was found), or `nil` when the second listing failed
 function M.abortAll(b, bucket, prefix)
    local list, msg, info = M.list(b, bucket, prefix)
    if not list then return nil, msg, info end
+   if #list == 0 then return 0, 0 end
    for _, u in ipairs(list) do
       b:mpAbort({ bucket = bucket, key = u.key, id = u.id, etags = {} })
    end
-   return #list
+   local left = M.list(b, bucket, prefix)
+   return #list, left and #left
 end
 
 return M

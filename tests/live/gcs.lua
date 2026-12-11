@@ -15,7 +15,8 @@
 --   GCS_TEST_URL      gs://<bucket>/<object>: the bucket takes the test
 --                     objects, the object is only read (required)
 --   LCLOUD_TEST_PROXY a proxy for the scenario proxy, e.g.
---                     http://proxy.example:8080
+--                     http://proxy.example:8080; a password in it is
+--                     masked
 --
 -- Scenarios and what they move:
 --   existing   reads the object of GCS_TEST_URL: its attributes, the
@@ -26,14 +27,14 @@
 --   gcs        where GCS differs from S3: delete of a missing object
 --              (GCS answers 404), metadata back as x-goog-meta-*, the
 --              request id from x-guploader-uploadid, default type
---   errors     wrong secret, unknown access id, the code of NotFound
---              (a few requests, no data)
+--   errors     wrong secret, unknown access id, the code of NotFound, a
+--              proxy that is not there, an empty CA bundle (no data)
 --   presign    DELETE through a GET URL refused, an expired URL
 --              (waits 3 s)
 --   api        lcloud.new and fs:* with the key of the environment:
 --              write, read, ls, upload, download, copy, glob, rm and
---              CloudPath; a file of 9 MiB up in two parts and down
---              again, compared by SHA-256
+--              CloudPath; an empty file; a file of 9 MiB up in two
+--              parts and down again, compared by SHA-256
 --   s3compat   the plain S3 backend with endpoint storage.googleapis.com
 --              and region auto: put, get, delete
 --   multipart  one object of 5 MiB + 1000 bytes in two parts: the
@@ -48,16 +49,16 @@
 --              fs:download, compared by SHA-256
 --
 -- Without --scenario, the run moves about 14 MiB up and 9 MiB down,
--- with about 45 write operations (class A, listings included) and 35
+-- with about 45 write operations (class A, listings included) and 40
 -- reads (class B), well within the Always Free tier (5,000 and 50,000
 -- a month). GCS keeps the parts of an unfinished multipart upload
 -- without a time limit and bills them, so the end of the run also
 -- checks that no upload is left open below the prefix of the run (also
 -- with --keep) and aborts what it finds. All objects go below
 -- lcloud_live/<random>/ in the bucket and are removed at the end,
--- unless --keep is given; the last lines check that none
--- is left. Temporary files are made by lcloud (util.tmpFile) and
--- removed at the end.
+-- unless --keep is given; the last lines check that none is left.
+-- Temporary files are made by lcloud (util.tmpFile) and removed at the
+-- end.
 --
 -- Credentials come from the environment only and are never printed:
 -- every message is masked.

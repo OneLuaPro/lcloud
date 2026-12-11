@@ -34,6 +34,16 @@ local M = {}
 local Run = {}
 Run.__index = Run
 
+--- How far a time of the server may be from the clock of this computer,
+-- in seconds: a wider window proves nothing more, a narrower one fails
+-- on a clock that is a few minutes off.
+Run.clockSlack = 900
+
+--- The password of a proxy URL `scheme://user:password@host`, or nil.
+function M.proxyPassword(url)
+   return url and url:match("^%a[%w+.-]*://[^:/@]*:([^@]+)@")
+end
+
 --- A new run.
 -- `opts`: `prog` (the name in --help), `title` (the line of --help),
 -- `banner` (the first line of the output, after the version),

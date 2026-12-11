@@ -12,7 +12,7 @@
 -- Against AWS, only with LCLOUD_TEST_LIVE=1: the contract against the
 -- bucket of AWS_TEST_S3_URL (or AWS_TEST_S3_BUCKET), with
 -- AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION and optionally
--- AWS_SESSION_TOKEN. It moves about 11 MB up and 5 MB down and removes
+-- AWS_SESSION_TOKEN. It moves about 10 MiB up and 5 MiB down and removes
 -- its objects below lcloud_contract/<random>/.
 
 local fakeS3 = require("spec.support.fakeS3")
