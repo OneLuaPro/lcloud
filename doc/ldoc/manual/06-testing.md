@@ -56,7 +56,7 @@ script lists its scenarios and how much data they move; a large file
 is uploaded only on request.
 
 ```
-lua tests/live/s3.lua --scenario basic
+lua tests/live/s3.lua --scenario names
 lua tests/live/azure.lua
 lua tests/live/gcs.lua --scenario large --size-mb 64
 ```

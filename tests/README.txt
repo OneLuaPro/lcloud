@@ -20,8 +20,10 @@ Environment variables
 Credentials come from the environment only, never from the repository,
 and the scripts mask them in every message. The names are those of
 the checks of luasql (checks/duckdb_extensions.lua). Set only what the
-providers you test need; a script skips a scenario whose variables
-are missing, and busted marks the contract as pending.
+providers you test need. A script stops with a line "set ..." when
+a required variable of its provider is missing, and skips a scenario
+whose optional variables are missing; busted marks the contract as
+pending.
 
 AWS S3
   AWS_ACCESS_KEY_ID       the access key (required)
@@ -116,10 +118,11 @@ prefix the command with LCLOUD_TEST_LIVE=1 instead):
 The live scripts, one provider each, all scenarios or only some:
 
   lua tests/live/s3.lua
-  lua tests/live/azure.lua --scenario basic --scenario api
+  lua tests/live/azure.lua --scenario sas --scenario api
   lua tests/live/gcs.lua --scenario large --size-mb 64
 
 The header of each script lists its scenarios, how much data they
-move and its exit codes (0 = all checks passed, 1 = a check failed,
-2 = an unknown scenario). The scripts load lcloud from lua/ of the
+move and its exit codes (0 = all checks passed, 1 = a check failed
+or no scenario ran a check, 2 = an unknown scenario or a missing
+required variable). The scripts load lcloud from lua/ of the
 repository, not an installed one.
