@@ -24,16 +24,21 @@
 -- Scenarios and what they move:
 --   existing   reads the object of AWS_TEST_S3_URL: its attributes, the
 --              first KiB and the first bytes through a presigned URL
---   names      a key with space, umlaut, +, %, (, &, =: put, get, list
+--   names      keys with space, umlaut, +, %, (, &, =, <>: put with
+--              metadata, head, get, list, copy, presigned GET, fs:read,
+--              fs:ls, fs:glob, delete
 --   errors     wrong secret, unknown key id, wrong region, the code of
 --              NotFound (a few requests, no data)
 --   presign    DELETE through a GET URL refused, an expired URL
 --              (waits 3 s)
 --   api        lcloud.new and fs:* with the credentials of the
 --              environment: write, read, ls, upload, download, copy,
---              glob, rm and CloudPath (small objects)
+--              glob, rm and CloudPath; a file of 9 MiB up in two parts
+--              and down again, compared by SHA-256
 --   multipart  one object of 5 MiB + 1000 bytes in two parts: the
 --              etag formula, a repeated completion
+--   abort      mpAbort of an upload with one part of 1000 bytes; the
+--              upload is no longer open
 --   tree       deleteTree of six small objects below a prefix; one
 --              object beside it stays
 --   proxy      put, get and delete through LCLOUD_TEST_PROXY
@@ -41,10 +46,13 @@
 --              up with fs:upload (multipart, progress) and down with
 --              fs:download, compared by SHA-256
 --
--- Without --scenario, the run moves about 5 MiB up and a few KiB
--- down. All objects go below lcloud_live/<random>/ in the bucket and
--- are removed at the end, unless --keep is given; the last lines check
--- that none is left. Temporary files are made by lcloud
+-- Without --scenario, the run moves about 14 MiB up and 9 MiB down.
+-- AWS bills the parts of an unfinished multipart upload, so the end of
+-- the run checks that no upload is left open below the prefix of the
+-- run (also with --keep) and aborts what it finds. All objects go
+-- below lcloud_live/<random>/ in the bucket and are removed at the
+-- end, unless --keep is given; the last lines check that none is
+-- left. Temporary files are made by lcloud
 -- (util.tmpFile) and removed at the end.
 --
 -- Credentials come from the environment only and are never printed:

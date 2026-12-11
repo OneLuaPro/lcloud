@@ -23,7 +23,9 @@
 -- `skip` (set of scenario names to skip: `presign`, `multipart`,
 -- `copy`), `missingBucket` (the kind of failure for a bucket that does
 -- not exist, default `NotFound`; e.g. `Auth` for a SAS token of one
--- container).
+-- container), `uploads` (true for S3 and GCS: after an abort and at
+-- the end, no multipart upload may be open below the prefix; the end
+-- aborts what it finds and fails).
 -- @module spec.contract
 
 local busted = require("busted")
@@ -35,6 +37,7 @@ local crypto = require("lcloud.core.crypto")
 local http = require("lcloud.core.http")
 local stream = require("lcloud.core.stream")
 local failureOf = require("spec.support.failure")
+local uploads = require("spec.support.uploads")
 
 -- check the shape of a failure
 local function assertFailure(provider, kind, r, msg, info)
@@ -81,15 +84,27 @@ return function(cfg)
 
       teardown(function()
          if not b then return end
+         -- open uploads cost money; abort them first, fail below
+         local open, omsg
+         if cfg.uploads then
+            open, omsg = uploads.abortAll(b, bucket, prefix)
+         end
          -- real folders (Azure HNS) only go with deleteTree
-         if b.deleteTree and b:deleteTree(bucket, prefix) then return end
-         local token
-         repeat
-            local r = b:list(bucket, prefix, { token = token })
-            if not r then break end
-            for _, item in ipairs(r.items) do b:delete(bucket, item.key) end
-            token = r.next
-         until not token
+         if not (b.deleteTree and b:deleteTree(bucket, prefix)) then
+            local token
+            repeat
+               local r = b:list(bucket, prefix, { token = token })
+               if not r then break end
+               for _, item in ipairs(r.items) do
+                  b:delete(bucket, item.key)
+               end
+               token = r.next
+            until not token
+         end
+         if cfg.uploads then
+            assert.are.equal(0, open, "multipart uploads left open below "
+                                .. prefix .. ": " .. tostring(open or omsg))
+         end
       end)
 
       it("has limits", function()
@@ -105,18 +120,23 @@ return function(cfg)
       end)
 
       it("puts a string and reads its attributes", function()
-         -- metadata names come back in lower case
-         local r = assert(b:put(bucket, k("a.txt"), "hello", {
-                                   contentType = "text/plain",
-                                   metadata = { Purpose = "contract" } }))
+         -- UTF-8 content, a type with a parameter, a metadata value with
+         -- slashes; metadata names come back in lower case
+         local text = "h\195\164llo \226\130\172"
+         local r = assert(b:put(bucket, k("a.txt"), text, {
+                                   contentType = "text/plain; charset=utf-8",
+                                   metadata = { Purpose = "contract",
+                                                Run = prefix } }))
          assertEtag(r.etag)
          local st = assert(b:head(bucket, k("a.txt")))
-         assert.are.equal(5, st.size)
+         assert.are.equal(#text, st.size)
          assertTime(st.modification)
          assertEtag(st.etag)
-         assert.are.equal("text/plain", st.contentType)
+         assert.are.equal(r.etag, st.etag, "head must give the etag of put")
+         assert.are.equal("text/plain; charset=utf-8", st.contentType)
          assert.is_table(st.metadata)
-         assert.are.same({ purpose = "contract" }, st.metadata)
+         assert.are.same({ purpose = "contract", run = prefix }, st.metadata)
+         assert.are.equal(text, b:get(bucket, k("a.txt")))
       end)
 
       it("overwrites an object", function()
@@ -249,10 +269,16 @@ return function(cfg)
          assert.is_true(pages >= 3, "maxKeys = 2 must give pages")
       end)
 
-      itUnless("copy", "copies on the server", function()
-         assert(b:put(bucket, k("c1.txt"), "copy me", {}))
+      itUnless("copy", "copies on the server, with type and metadata",
+               function()
+         assert(b:put(bucket, k("c1.txt"), "copy me", {
+                         contentType = "text/csv",
+                         metadata = { purpose = "copy" } }))
          assert.is_true(b:copy(bucket, k("c1.txt"), bucket, k("c2.txt")))
          assert.are.equal("copy me", b:get(bucket, k("c2.txt")))
+         local st = assert(b:head(bucket, k("c2.txt")))
+         assert.are.equal("text/csv", st.contentType)
+         assert.are.same({ purpose = "copy" }, st.metadata)
       end)
 
       itUnless("copy", "fails to copy a missing source as NotFound",
@@ -323,6 +349,12 @@ return function(cfg)
                                 function() return false end))
          assert.is_true(b:mpAbort(h))
          assertFailure(provider, "NotFound", b:head(bucket, k("abort.bin")))
+         if cfg.uploads then
+            -- before completion there is no object anyway; the upload
+            -- itself must be gone
+            local open = assert(uploads.list(b, bucket, k("abort.bin")))
+            assert.are.equal(0, #open, "the upload is still open")
+         end
       end)
 
       it("aborts a put through progress", function()

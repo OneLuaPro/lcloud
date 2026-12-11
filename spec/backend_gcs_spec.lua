@@ -67,6 +67,7 @@ do
    require("spec.contract")({
       name = "gcs against the fake, path style",
       provider = "gcs",
+      uploads = true,
       bucket = BUCKET,
       fetch = fake.http,
       new = function() return (load(fake.http, gcsCfg())) end,
@@ -78,6 +79,7 @@ do
    require("spec.contract")({
       name = "gcs against the fake, virtual-hosted",
       provider = "gcs",
+      uploads = true,
       bucket = BUCKET,
       fetch = fake.http,
       new = function()
@@ -561,6 +563,7 @@ if live and liveBucket then
    require("spec.contract")({
       name = "gcs against Google Cloud Storage, bucket " .. liveBucket,
       provider = "gcs",
+      uploads = true,
       bucket = liveBucket,
       new = function()
          return (load(require("lcloud.core.http"), nil))

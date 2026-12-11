@@ -100,6 +100,7 @@ do
    require("spec.contract")({
       name = "s3 against the fake, virtual-hosted",
       provider = "s3",
+      uploads = true,
       bucket = BUCKET,
       fetch = fake.http,
       new = function() return (load(fake.http, awsCfg())) end,
@@ -111,6 +112,7 @@ do
    require("spec.contract")({
       name = "s3 against the fake, path style with a session token",
       provider = "s3",
+      uploads = true,
       bucket = BUCKET,
       fetch = fake.http,
       new = function()
@@ -1126,6 +1128,7 @@ if live and liveBucket then
    require("spec.contract")({
       name = "s3 against AWS, bucket " .. liveBucket,
       provider = "s3",
+      uploads = true,
       bucket = liveBucket,
       new = function()
          return (load(require("lcloud.core.http"), nil))

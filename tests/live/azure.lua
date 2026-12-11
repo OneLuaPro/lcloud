@@ -29,10 +29,15 @@
 -- Scenarios and what they move:
 --   existing   head and the first KiB of AZURE_TEST_BLOB, with the key
 --              and with the service principal
+--   names      a name with space, umlaut, +, %, (, &, =, <>: put, head,
+--              get, list, copy, delete, with the key and with the
+--              service principal
 --   errors     wrong key, wrong client secret (no data)
---   presign    DELETE through a presigned GET URL refused
+--   presign    DELETE through a presigned GET URL refused; the odd name
+--              read through a presigned URL
 --   sas        a container SAS made from the key: put, get, list, copy,
---              delete; presign NotSupported, a read-only token
+--              delete, also of the odd name; presign NotSupported, a
+--              read-only token
 --   sp         the service principal: presign says NotSupported
 --   multipart  blocks of 1 MiB and a few bytes, put out of order;
 --              about 1 MiB up and down
@@ -193,6 +198,41 @@ local function roundTrip(b, tag)
              b:head(CONTAINER, k(tag .. "/c.txt")))
 end
 
+-- a name with characters that need care in signatures, URLs and XML
+local ODD = "a b+c%\195\188~(1)&=<x>.txt"
+
+-- an odd name through put, head, get, list, copy and delete
+local function oddTrip(b, tag)
+   local dir = k(tag .. "/odd/")
+   local name, copy = dir .. ODD, dir .. "copy " .. ODD
+   local r, msg, inf = b:put(CONTAINER, name, "odd", {})
+   check(tag .. ": put with space, umlaut, +, %, (, &, =, <> in the name",
+         r, why(msg, inf))
+   local st
+   st, msg, inf = b:head(CONTAINER, name)
+   check(tag .. ": head of the odd name", st and st.size == 3,
+         st and st.size or why(msg, inf))
+   local data
+   data, msg, inf = b:get(CONTAINER, name)
+   check(tag .. ": get of the odd name", data == "odd",
+         data or why(msg, inf))
+   r, msg, inf = b:list(CONTAINER, dir, {})
+   check(tag .. ": list gives the odd name unchanged",
+         r and #r.items == 1 and r.items[1].key == name,
+         r and (r.items[1] and r.items[1].key or "no item")
+            or why(msg, inf))
+   r, msg, inf = b:copy(CONTAINER, name, CONTAINER, copy)
+   check(tag .. ": copy from and to an odd name", r == true, why(msg, inf))
+   data = b:get(CONTAINER, copy)
+   check(tag .. ": the copy reads back", data == "odd", data)
+   for _, n in ipairs({ copy, name }) do
+      r, msg, inf = b:delete(CONTAINER, n)
+      check(tag .. ": delete of an odd name", r == true, why(msg, inf))
+   end
+   checkKind(tag .. ": head after delete is NotFound", "NotFound",
+             b:head(CONTAINER, name))
+end
+
 ----------------------------------------------------------------------
 -- scenarios
 
@@ -220,6 +260,12 @@ live:scenario("existing", "head and 1 KiB of AZURE_TEST_BLOB", function()
    end
 end)
 
+live:scenario("names", "odd names with the key and the service"
+                 .. " principal", function()
+   if CS then oddTrip(withKey(), "key") end
+   if hasSp then oddTrip(withSp(), "sp") end
+end)
+
 live:scenario("errors", "wrong key or client secret", function()
    if ACCOUNT_KEY then
       local wrong = CS:gsub("AccountKey=[^;]+", "AccountKey="
@@ -243,7 +289,7 @@ live:scenario("errors", "wrong key or client secret", function()
    end
 end)
 
-live:scenario("presign", "DELETE through a GET URL refused", function()
+live:scenario("presign", "DELETE refused; an odd name by URL", function()
    if not needKey() then return end
    local b = withKey()
    local r, msg, inf = b:put(CONTAINER, k("p.txt"), "presigned", {})
@@ -257,6 +303,18 @@ live:scenario("presign", "DELETE through a GET URL refused", function()
    check("the GET URL does not delete", status == 403, tostring(status))
    check("the blob is still there",
          b:get(CONTAINER, k("p.txt")) == "presigned")
+   local odd = k("podd/" .. ODD)
+   r, msg, inf = b:put(CONTAINER, odd, "odd", {})
+   if not check("put of an odd name", r, why(msg, inf)) then return end
+   url, msg, inf = b:presign(CONTAINER, odd, { expires = 300,
+                                               method = "GET" })
+   if not check("presign GET of the odd name", url, why(msg, inf)) then
+      return
+   end
+   live:secret(url:match("sig=([^&]+)"))
+   local got, _, body = http.request({ url = url })
+   check("read the odd name with the URL alone", got == 200
+            and body == "odd", tostring(got))
 end)
 
 live:scenario("sas", "a container SAS made from the key", function()
@@ -271,6 +329,7 @@ live:scenario("sas", "a container SAS made from the key", function()
    if endpoint then cfg.endpoint = endpoint end
    local b = azure.new(cfg, {})
    roundTrip(b, "sas")
+   oddTrip(b, "sas")
    local url, msg, inf = b:presign(CONTAINER, k("sas/a.txt"),
                                    { expires = 300, method = "GET" })
    check("sas: presign says NotSupported",
@@ -437,7 +496,8 @@ live:main({
    -- remove the test objects with whatever credentials there are; on an
    -- account with a hierarchical namespace, folders are entries of
    -- their own, which deleteTree removes as well
-   cleanup = function()
+   cleanup = function(keep)
+      if keep then return end
       local b = CS and withKey() or withSp()
       local ok, msg, inf = b:deleteTree(CONTAINER, PREFIX)
       check("clean up below " .. PREFIX .. " with deleteTree", ok,

@@ -153,7 +153,8 @@ function Run.makeFile(_, path, size)
    local block = crypto.random(1024 * 1024)
    local written, i = 0, 0
    while written < size do
-      -- each MiB another rotation of the block, so no two are equal
+      -- each MiB another rotation of the block (seven in turn), so
+      -- that neighbors differ
       i = i + 1
       local chunk = block:sub(i % 7 + 1) .. block:sub(1, i % 7)
       chunk = chunk:sub(1, size - written)
@@ -253,9 +254,10 @@ function Run:runAll(hooks)
    self.ranChecks = self.passed + self.failed > before
    if self.args.keep then
       self:info("--keep: the objects below " .. self.prefix .. " stay")
-   elseif hooks.cleanup then
+   end
+   if hooks.cleanup then
       print("-- cleanup")
-      hooks.cleanup()
+      hooks.cleanup(self.args.keep)
    end
 end
 
@@ -265,7 +267,9 @@ end
 -- `hooks`: `missing()` returns a list of lines "set ..." for the
 -- required variables that are not set (empty or nil when all are
 -- there); `setup()` makes what the scenarios need and returns false
--- after a failed check; `cleanup()` removes the objects of the run.
+-- after a failed check; `cleanup(keep)` removes the objects of the
+-- run, unless `keep` (--keep) is true, and checks what must not stay
+-- even then.
 function Run:main(hooks)
    self.args = self:parse()
    local missing = hooks.missing and hooks.missing() or {}

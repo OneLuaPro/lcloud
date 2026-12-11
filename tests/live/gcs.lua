@@ -20,7 +20,9 @@
 -- Scenarios and what they move:
 --   existing   reads the object of GCS_TEST_URL: its attributes, the
 --              first KiB and the first bytes through a presigned URL
---   names      a key with space, umlaut, +, %, (, &, =: put, get, list
+--   names      keys with space, umlaut, +, %, (, &, =, <>: put with
+--              metadata, head, get, list, copy, presigned GET, fs:read,
+--              fs:ls, fs:glob, delete
 --   gcs        where GCS differs from S3: delete of a missing object
 --              (GCS answers 404), metadata back as x-goog-meta-*, the
 --              request id from x-guploader-uploadid, default type
@@ -30,11 +32,14 @@
 --              (waits 3 s)
 --   api        lcloud.new and fs:* with the key of the environment:
 --              write, read, ls, upload, download, copy, glob, rm and
---              CloudPath (small objects)
+--              CloudPath; a file of 9 MiB up in two parts and down
+--              again, compared by SHA-256
 --   s3compat   the plain S3 backend with endpoint storage.googleapis.com
 --              and region auto: put, get, delete
 --   multipart  one object of 5 MiB + 1000 bytes in two parts: the
 --              etag formula, a repeated completion
+--   abort      mpAbort of an upload with one part of 1000 bytes; the
+--              upload is no longer open
 --   tree       deleteTree of six small objects below a prefix; one
 --              object beside it stays
 --   proxy      put, get and delete through LCLOUD_TEST_PROXY
@@ -42,14 +47,15 @@
 --              up with fs:upload (multipart, progress) and down with
 --              fs:download, compared by SHA-256
 --
--- Without --scenario, the run moves about 5 MiB up and a few KiB down,
--- with about 35 write operations (class A, listings included) and 25
+-- Without --scenario, the run moves about 14 MiB up and 9 MiB down,
+-- with about 45 write operations (class A, listings included) and 35
 -- reads (class B), well within the Always Free tier (5,000 and 50,000
 -- a month). GCS keeps the parts of an unfinished multipart upload
 -- without a time limit and bills them, so the end of the run also
--- checks that no upload is left open below the prefix of the run. All
--- objects go below lcloud_live/<random>/ in the bucket and are removed
--- at the end, unless --keep is given; the last lines check that none
+-- checks that no upload is left open below the prefix of the run (also
+-- with --keep) and aborts what it finds. All objects go below
+-- lcloud_live/<random>/ in the bucket and are removed at the end,
+-- unless --keep is given; the last lines check that none
 -- is left. Temporary files are made by lcloud (util.tmpFile) and
 -- removed at the end.
 --
@@ -80,27 +86,6 @@ local testUrl = var("GCS_TEST_URL")
 if testUrl then
    bucket, existingKey = testUrl:match("^gs://([^/]+)/?(.*)$")
    if existingKey == "" then existingKey = nil end
-end
-
--- the number of unfinished multipart uploads below the prefix, through
--- the internal call of the backend (ListMultipartUploads); they are
--- aborted. GCS bills their parts until then.
-local function openUploads(ctx)
-   local b = ctx.b
-   local status, h, body = b:call({ method = "GET", bucket = ctx.bucket,
-                                    query = { uploads = true,
-                                              prefix = ctx.prefix },
-                                    idempotent = true })
-   if not status then return ctx.live:describe(h, body) end
-   local doc = xml.parse(body or "")
-   local res = doc and xml.find(doc, "ListMultipartUploadsResult")
-   if not res then return "no ListMultipartUploadsResult" end
-   local uploads = xml.all(res, "Upload")
-   for _, u in ipairs(uploads) do
-      b:mpAbort({ bucket = ctx.bucket, key = xml.text(u, "Key"),
-                  id = xml.text(u, "UploadId"), etags = {} })
-   end
-   return #uploads
 end
 
 require("tests.live.s3like")({
@@ -213,10 +198,4 @@ require("tests.live.s3like")({
          end,
       },
    },
-
-   cleanup = function(ctx)
-      local open = openUploads(ctx)
-      ctx.live:check("no multipart upload left open below " .. ctx.prefix,
-                     open == 0, open)
-   end,
 })

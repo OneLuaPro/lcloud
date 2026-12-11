@@ -17,13 +17,16 @@
 -- and `existingKey` (from it), `cfg()` (the backend settings from the
 -- environment), `missing()` (lines "set ..." for missing required
 -- variables), `wrongSecret`, `unknownKeyId`, `expired(live, status,
--- body)` (checks the answer to an expired URL), and optionally
--- `errors(ctx)` (more steps of the scenario errors), `cleanup(ctx)`
--- (more steps of the cleanup) and `extra` (a list of scenarios
--- `{ after = name, name = ..., help = ..., fn = function(ctx) }`).
+-- headers, body)` (checks the answer to an expired URL), and
+-- optionally `errors(ctx)` (more steps of the scenario errors) and
+-- `extra` (a list of scenarios `{ after = name, name = ..., help = ...,
+-- fn = function(ctx) }`).
 -- `ctx` holds `live`, `b` (the backend), `bucket`, `prefix`, `k(name)`
 -- (the key below the prefix), `uri(name)` and `backend(override,
 -- opts)`.
+-- Both services bill the parts of an unfinished multipart upload, so
+-- the end of the run checks that none is open below the prefix, also
+-- with --keep, and aborts what it finds.
 -- The function runs the test and ends the process.
 
 local lcloud = require("lcloud")
@@ -31,6 +34,7 @@ local crypto = require("lcloud.core.crypto")
 local http = require("lcloud.core.http")
 local stream = require("lcloud.core.stream")
 local util = require("lcloud.core.util")
+local uploads = require("spec.support.uploads")
 local support = require("tests.live.support")
 
 return function(p)
@@ -113,16 +117,60 @@ return function(p)
       end
    end)
 
-   scenario("names", "a key with space, umlaut, +, %, (, &, =", function()
+   scenario("names", "odd keys: put, head, get, list, copy, presign, fs",
+            function()
       local b = ctx.b
-      local odd = k("odd/a b+c%\195\188~(1)&=.txt")
-      live:checkOk("put with space, umlaut, +, %, (, &, = in the key",
-                   b:put(bucket, odd, "odd", {}))
+      local name = "a b+c%\195\188~(1)&=<x>.txt"
+      local odd, copy = k("odd/" .. name), k("odd/copy " .. name)
+      -- a metadata name with a hyphen, a value with slashes
+      live:checkOk("put with space, umlaut, +, %, (, &, =, <> in the key",
+                   b:put(bucket, odd, "odd", {
+                            metadata = { ["run-id"] = prefix } }))
+      local st, msg, inf = b:head(bucket, odd)
+      live:check("head of the odd key, metadata run-id", st
+                    and st.size == 3 and st.metadata
+                    and st.metadata["run-id"] == prefix,
+                 st and tostring(st.metadata and st.metadata["run-id"])
+                    or live:describe(msg, inf))
       live:check("get of the odd key", b:get(bucket, odd) == "odd")
       local all = live:checkOk("list of the odd key",
                                b:list(bucket, k("odd/"), {}))
       live:check("list gives the odd key unchanged", all and all.items[1]
                     and all.items[1].key == odd)
+      live:checkOk("copy from and to an odd key",
+                   b:copy(bucket, odd, bucket, copy))
+      live:check("get of the copy", b:get(bucket, copy) == "odd")
+      local url = live:checkOk("presigned GET of the odd key",
+                               b:presign(bucket, odd, { expires = 300,
+                                                        method = "GET" }))
+      if url then
+         local status, _, body = http.request({ url = url })
+         live:check("read the odd key with the URL alone", status == 200
+                       and body == "odd", tostring(status))
+      end
+      local fs = lcloud.new()
+      if live:checkOk("fs:auth('" .. p.provider .. "')",
+                      fs:auth(p.provider)) then
+         live:check("fs:read of the odd URI",
+                    fs:read(uri("odd/" .. name)) == "odd")
+         local list = fs:ls(uri("odd/"))
+         local names = {}
+         for _, e in ipairs(list or {}) do names[#names + 1] = e.name end
+         table.sort(names)
+         live:check("fs:ls gives both odd names",
+                    names[1] == name and names[2] == "copy " .. name,
+                    table.concat(names, " | "))
+         local globbed = {}
+         for u in fs:glob(uri("odd/a b*.txt")) do
+            globbed[#globbed + 1] = u
+         end
+         live:check("fs:glob 'a b*.txt' finds the odd URI",
+                    #globbed == 1 and globbed[1] == uri("odd/" .. name),
+                    table.concat(globbed, " | "))
+      end
+      live:check("delete of the copy", b:delete(bucket, copy) == true)
+      live:checkKind("head after delete: NotFound", "NotFound",
+                     b:head(bucket, copy))
    end)
 
    scenario("errors", "wrong secret and key id; codes of NotFound",
@@ -206,6 +254,27 @@ return function(p)
       live:check("fs:copy",
                  fs:copy(uri("api/w.txt"), uri("api/c.txt")) == true)
 
+      -- 9 MiB: two parts of the default chunk size of 8 MiB
+      local big, back = live:tmpFile(), live:tmpFile()
+      local size = 9 * 1024 * 1024
+      local sha = live:makeFile(big, size)
+      local calls = 0
+      live:check("fs:upload of 9 MiB in parts",
+                 fs:upload(big, uri("api/big/9.bin"), {
+                              progress = function() calls = calls + 1 end })
+                    == true)
+      live:check("progress was called", calls > 0, calls)
+      local bst = fs:stat(uri("api/big/9.bin"))
+      live:check("size and a multipart etag", bst and bst.size == size
+                    and tostring(bst.etag):find("-", 1, true) ~= nil,
+                 bst and (bst.size .. " " .. tostring(bst.etag)))
+      live:check("fs:download of 9 MiB",
+                 fs:download(uri("api/big/9.bin"), back) == true)
+      live:check("SHA-256 of the download equals the file",
+                 live:fileSha(back) == sha)
+      live:check("fs:rm of the big object",
+                 fs:rm(uri("api/big/9.bin")) == true)
+
       local list = live:checkOk("fs:ls", fs:ls(uri("api/")))
       if list then
          local names = {}
@@ -273,6 +342,20 @@ return function(p)
                    amsg, ainfo)
       live:check("it returns the same etag", again and r
                     and again.etag == r.etag, again and again.etag)
+   end)
+
+   scenario("abort", "mpAbort of an upload with one part of 1000 bytes",
+            function()
+      local b = ctx.b
+      local h = live:checkOk("start the upload",
+                             b:mpCreate(bucket, k("ab.bin"), {}))
+      if not h then return end
+      live:checkOk("one part of 1000 bytes",
+                   b:mpPart(h, 1, stream.stringSource(crypto.random(1000))))
+      live:check("mpAbort", b:mpAbort(h) == true)
+      local open, msg, inf = uploads.list(b, bucket, k("ab.bin"))
+      live:check("the upload is no longer open", open and #open == 0,
+                 open and (#open .. " open") or live:describe(msg, inf))
    end)
 
    scenario("tree", "deleteTree of a few small objects below a prefix",
@@ -363,8 +446,13 @@ return function(p)
          end
          live:info("bucket " .. bucket .. ", objects below " .. prefix)
       end,
-      cleanup = function()
+      cleanup = function(keep)
          local b = ctx.b
+         -- open uploads are no test objects to look at, and they cost
+         local open, omsg, oinf = uploads.abortAll(b, bucket, prefix)
+         live:check("no multipart upload left open below " .. prefix,
+                    open == 0, open or live:describe(omsg, oinf))
+         if keep then return end
          local left, token = 0, nil
          repeat
             local page = b:list(bucket, prefix, { token = token })
@@ -380,7 +468,6 @@ return function(p)
          live:check("no object left below " .. prefix,
                     after and #after.items == 0,
                     after and #after.items or live:describe(lmsg, linfo))
-         if p.cleanup then p.cleanup(ctx) end
       end,
    })
 end
