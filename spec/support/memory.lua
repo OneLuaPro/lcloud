@@ -12,6 +12,13 @@
 -- `b:inject(method, kind, code, skip)` makes a later call of `method`
 -- fail like a service would: the call after `skip` (default 0) more
 -- calls returns `nil, msg, info` with that `kind` and `code`, once.
+--
+-- `b:cut(n, fn)` breaks the next `get` that has data for its sink:
+-- after `n` bytes, if there are that many, it fails like a closed
+-- connection (kind `Transport`,
+-- code `PARTIAL_FILE`, retryable), and `fn()`, if given, runs at that
+-- moment (e.g. to change the object). With cfg `noVersion`, `onMeta`
+-- of `get` gets no `version`, as from a service without a strong ETag.
 -- @module spec.support.memory
 
 local crypto = require("lcloud.core.crypto")
@@ -38,8 +45,10 @@ function M.new(cfg)
    b.presignable = cfg.presign
    b.folders = cfg.folders
    if cfg.deleteTree then b.deleteTree = Backend.removeTree end
+   b.noVersion = cfg.noVersion
    b.calls = {}
    b.faults = {}
+   b.cuts = {}
    return b
 end
 
@@ -55,6 +64,11 @@ function Backend:inject(method, kind, code, skip)
    queue[#queue + 1] = { kind = kind, code = code or kind,
                          skip = skip or 0 }
    self.faults[method] = queue
+end
+
+--- Let the next `get` with data break after `n` bytes; see the module.
+function Backend:cut(n, fn)
+   self.cuts[#self.cuts + 1] = { left = n, fn = fn }
 end
 
 function Backend:fail(kind, code, msg, status)
@@ -123,20 +137,45 @@ function Backend:get(bucket, key, o)
    if not obj then
       return self:fail("NotFound", "NoSuchKey", "not found: " .. key, 404)
    end
-   local data = obj.data
+   if o.ifVersion ~= nil and o.ifVersion ~= obj.etag then
+      return self:fail("Conflict", "PreconditionFailed",
+                       "precondition failed: " .. key, 412)
+   end
+   local data, first = obj.data, 0
    if o.range then
-      local first, last = o.range[1], o.range[2] or (#data - 1)
+      local last
+      first, last = o.range[1], o.range[2] or (#data - 1)
       if first >= #data then
          return self:fail("Invalid", "InvalidRange", "invalid range", 416)
       end
       data = data:sub(first + 1, last + 1)
    end
-   if o.progress and o.progress(#data, #data) == false then
+   if o.onMeta then
+      local ok, mmsg, minfo = o.onMeta({
+            version = not self.noVersion and obj.etag or nil,
+            size = #obj.data, first = first })
+      if ok == nil and mmsg ~= nil then return nil, mmsg, minfo end
+   end
+   -- a break of the connection after cut.left bytes
+   local full = #data
+   local cut = full > 0 and o.sink and table.remove(self.cuts, 1)
+   if cut and cut.left > full then cut = nil end
+   if cut then data = data:sub(1, cut.left) end
+   if o.progress and o.progress(#data, full) == false then
       return errors.aborted(self.provider)
    end
    if not o.sink then return data end
-   local ok, smsg, sinfo = o.sink(data)
-   if ok == nil and smsg ~= nil then return nil, smsg, sinfo end
+   if data ~= "" then
+      local ok, smsg, sinfo = o.sink(data)
+      if ok == nil and smsg ~= nil then return nil, smsg, sinfo end
+   end
+   if cut then
+      if cut.fn then cut.fn() end
+      return errors.fail("transfer closed with outstanding read data"
+                            .. " remaining",
+                         { provider = self.provider, kind = "Transport",
+                           code = "PARTIAL_FILE" })
+   end
    return true
 end
 

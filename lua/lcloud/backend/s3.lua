@@ -470,7 +470,7 @@ function Backend:call(r)
          method = r.method,
          url = base .. path .. (qs ~= "" and ("?" .. qs) or ""),
          headers = headers, body = r.body, source = r.source,
-         sink = r.sink, progress = r.progress,
+         sink = r.sink, progress = r.progress, onHeaders = r.onHeaders,
          idempotent = r.idempotent, budget = r.budget,
    })
    if not status then
@@ -590,10 +590,18 @@ function Backend:head(bucket, key)
 end
 
 --- Read an object or a range of it.
+-- A range must come back as asked (206 from its first byte), or as
+-- the whole object (200) for `{0}`; else the read fails with kind
+-- `Server` and code `BadResponse` before any byte reaches the sink.
 -- @string bucket
 -- @string key
 -- @tab[opt] o `sink`, `range = {first, last}` (bytes from 0, `last`
--- included and optional), `progress`
+-- included and optional), `progress`; `ifVersion`, a `version` from
+-- `onMeta`: the object only if it is still that one, else kind
+-- `Conflict` with status 412 (sent as `If-Match`); `onMeta`,
+-- `function(meta)` called before the first byte with `{version,
+-- size, first}` (see `util.getMeta`), whose `nil, msg, info` stops the
+-- transfer
 -- @treturn ?string|bool the content without a sink, else `true`
 -- @treturn ?string message
 -- @treturn ?tab info
@@ -602,8 +610,9 @@ function Backend:get(bucket, key, o)
    checkKey(self, key)
    o = o or {}
    local headers = {}
+   local first, last
    if o.range ~= nil then
-      local first, last = o.range[1], o.range[2]
+      first, last = o.range[1], o.range[2]
       if math.type(first) ~= "integer" or first < 0
          or (last ~= nil and (math.type(last) ~= "integer"
                               or last < first)) then
@@ -613,9 +622,37 @@ function Backend:get(bucket, key, o)
       end
       headers["Range"] = "bytes=" .. first .. "-" .. (last or "")
    end
+   if o.ifVersion ~= nil then
+      if type(o.ifVersion) ~= "string" or o.ifVersion == "" then
+         error(self.provider .. ": ifVersion must be a non-empty string",
+               2)
+      end
+      headers["If-Match"] = '"' .. o.ifVersion .. '"'
+   end
+   if o.onMeta ~= nil and type(o.onMeta) ~= "function" then
+      error(self.provider .. ": onMeta must be a function", 2)
+   end
+   local function onHeaders(st, h)
+      local meta = util.getMeta(st, h)
+      -- the whole object is what bytes=0- asks for (RFC 9110 lets a
+      -- server ignore Range)
+      local whole = st == 200 and first == 0 and last == nil
+      if first and not whole and (st ~= 206 or meta.first ~= first) then
+         local got = st == 206 and ("bytes from " .. tostring(meta.first))
+            or ("status " .. st)
+         return self:fail(self.provider .. ": asked for bytes from "
+                             .. first .. ", got " .. got,
+                          { kind = "Server", code = "BadResponse",
+                            status = st, retryable = false,
+                            requestId = self:requestIdOf(h) })
+      end
+      if o.onMeta then return o.onMeta(meta) end
+      return true
+   end
    local status, h, body = self:call({
          method = "GET", bucket = bucket, key = key, headers = headers,
-         sink = o.sink, progress = o.progress, idempotent = true })
+         sink = o.sink, progress = o.progress, onHeaders = onHeaders,
+         idempotent = true })
    if not status then return nil, h, body end
    if o.sink then return true end
    return body

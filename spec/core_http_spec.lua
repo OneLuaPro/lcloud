@@ -497,6 +497,111 @@ describe("core.http", function()
       assert.are.equal(1, #sleeps)
    end)
 
+   -- the number of requests the test server got for an id of /cut
+   local function hits(id)
+      local _, _, body = client:request({ url = base .. "/hits/" .. id })
+      return tonumber(body)
+   end
+
+   it("hands the headers of a success to onHeaders first", function()
+      local events = {}
+      local status = client:request({
+            url = base .. "/cut/first", idempotent = true,
+            onHeaders = function(st, h)
+               events[#events + 1] = st .. " " .. tostring(h["etag"])
+               return true
+            end,
+            sink = function(chunk)
+               if #events == 1 then events[#events + 1] = "body" end
+               events[#events + 1] = #chunk > 0
+               return true
+            end })
+      assert.are.equal(200, status)
+      assert.are.same({ '200 "cut-v1"', "body" },
+                      { events[1], events[2] })
+      -- also without a body, after the transfer
+      events = {}
+      status = client:request({
+            url = base .. "/bytes/0", onHeaders = function(st)
+               events[#events + 1] = st
+               return true
+            end })
+      assert.are.equal(200, status)
+      assert.are.same({ 200 }, events)
+   end)
+
+   it("stops before the first byte when onHeaders fails", function()
+      local sunk = 0
+      local r, msg, info = client:request({
+            url = base .. "/cut/refused", idempotent = true,
+            onHeaders = function()
+               return nil, "not the range", { provider = "test",
+                                              kind = "Server",
+                                              code = "BadResponse",
+                                              retryable = false }
+            end,
+            sink = function(chunk) sunk = sunk + #chunk; return true end })
+      assert.is_nil(r)
+      assert.are.equal("not the range", msg)
+      assert.are.equal("BadResponse", info.code)
+      assert.are.equal(0, sunk)
+      assert.are.equal(1, hits("refused"))
+      assert.are.same({}, sleeps)
+   end)
+
+   it("does not call onHeaders for an error status", function()
+      local called = false
+      local status = client:request({
+            url = base .. "/status/404",
+            onHeaders = function() called = true; return true end })
+      assert.are.equal(404, status)
+      assert.is_false(called)
+   end)
+
+   it("hands on every byte before a break and does not repeat",
+      function()
+         -- the connection closes after 50000 of 100000 bytes; curl
+         -- passes all of them on before it reports the break (T7 of
+         -- review 2)
+         local got = {}
+         local r, _, info = client:request({
+               url = base .. "/cut/half?after=50000&times=5",
+               idempotent = true,
+               sink = function(chunk)
+                  got[#got + 1] = chunk
+                  return true
+               end })
+         assert.is_nil(r)
+         assert.are.equal("Transport", info.kind)
+         assert.are.equal("PARTIAL_FILE", info.code)
+         assert.is_true(info.retryable)
+         assert.are.equal(string.rep("0123456789", 5000),
+                          table.concat(got))
+         assert.are.equal(1, hits("half"))
+         assert.are.same({}, sleeps)
+   end)
+
+   it("repeats a broken body that went to no sink", function()
+      local status, _, body = client:request({
+            url = base .. "/cut/nosink?after=10", idempotent = true })
+      assert.are.equal(200, status)
+      assert.are.equal(100000, #body)
+      assert.are.equal(2, hits("nosink"))
+   end)
+
+   it("answers ranges and If-Match at /cut", function()
+      local status, h, body = client:request({
+            url = base .. "/cut/range",
+            headers = { Range = "bytes=99990-", ["If-Match"] = '"cut-v1"' } })
+      assert.are.equal(206, status)
+      assert.are.equal("bytes 99990-99999/100000", h["content-range"])
+      assert.are.equal("0123456789", body)
+      status = client:request({
+            url = base .. "/cut/range",
+            headers = { Range = "bytes=10-", ["If-Match"] = '"other"' } })
+      assert.are.equal(412, status)
+   end)
+
    it("aborts through progress", function()
       local r, msg, info = client:request({
             url = base .. "/bytes/100000",
@@ -548,6 +653,9 @@ describe("core.http", function()
       assert.has_error(function()
             client:request({ url = "http://x", source = {} })
       end, "request source needs read() and size")
+      assert.has_error(function()
+            client:request({ url = "http://x", onHeaders = true })
+      end, "request onHeaders must be a function")
    end)
 
    it("reports a bad CA bundle as Certificate", function()

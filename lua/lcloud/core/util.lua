@@ -166,6 +166,35 @@ function M.parseIsoDate(s)
    return t
 end
 
+--- What the headers of a GET response say about the object, for
+-- resuming a broken download.
+-- @int status 200 or 206
+-- @tab headers with lower-case names
+-- @treturn tab `{version, size, first}`: `version` the strong ETag
+-- without quotes (`nil` for a weak or missing one), `size` the size of
+-- the whole object (from `Content-Range` with 206, else from
+-- `Content-Length`; `nil` when unknown), `first` the first byte of the
+-- body (from `Content-Range` with 206, else 0; `nil` when unknown)
+function M.getMeta(status, headers)
+   local function int(v)
+      local n = tonumber(v or "")
+      return n and math.tointeger(n)
+   end
+   local etag = headers["etag"]
+   local version
+   if etag and not etag:find("^W/") then
+      version = etag:match('^"(.*)"$') or etag
+      if version == "" then version = nil end
+   end
+   if status == 206 then
+      local first, total = (headers["content-range"] or "")
+         :match("^bytes%s+(%d+)%-%d+/(%S+)$")
+      return { version = version, size = int(total), first = int(first) }
+   end
+   return { version = version, first = 0,
+            size = int(headers["content-length"]) }
+end
+
 -- -------------------------------------------------------------------
 -- clock
 

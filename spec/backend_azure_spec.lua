@@ -286,7 +286,16 @@ describe("azure backend, offline", function()
       end)
 
       it("gets a string, ranges and into a sink", function()
-         fake.route = function() return 200, {}, "ell" end
+         -- a range comes back as 206 from its first byte
+         fake.route = function(rec)
+            local a = (hdr(rec.headers, "x-ms-range") or "")
+               :match("^bytes=(%d+)%-")
+            if a then
+               return 206, { ["content-range"] = "bytes " .. a .. "-3/5" },
+                  "ell"
+            end
+            return 200, {}, "ell"
+         end
          assert.are.equal("ell", b:get("cont", "g.txt"))
          assert.is_true(fake.last().idempotent)
          assert(b:get("cont", "g.txt", { range = { 1, 3 } }))
@@ -1500,6 +1509,12 @@ describe("azure backend, offline", function()
          misuse("azure: put needs a string or a source", function()
                    b:put("cont", "k", 42, {})
          end)
+         misuse("azure: ifVersion must be a non-empty string", function()
+                   b:get("cont", "k", { ifVersion = 7 })
+         end)
+         misuse("azure: onMeta must be a function", function()
+                   b:get("cont", "k", { onMeta = "x" })
+         end)
       end)
 
       it("refuses bad upload handles and part numbers", function()
@@ -1770,6 +1785,63 @@ describe("azure backend against the fake Azure", function()
          assert.are.equal(401, info.status)
          assert.are.equal("InvalidAuthenticationInfo", info.code)
          assert.are.equal(1, service.tokenRequests)
+      end)
+
+      it("resumes a download of fs with x-ms-range and If-Match",
+         function()
+            local data = "0123456789"
+            assert(b:put(CONTAINER, prefix .. "v.txt", data, {}))
+            local fs = require("lcloud").new()
+            fs.backends.azure = b
+            service:cut(4)
+            local before = #service.requests
+            assert.are.equal(data, fs:read("az://" .. CONTAINER .. "/"
+                                              .. prefix .. "v.txt"))
+            assert.are.equal(before + 2, #service.requests)
+            local h = service.requests[before + 2].headers
+            assert.are.equal("bytes=4-", h["x-ms-range"])
+            local etag = service.containers[CONTAINER]
+               .blobs[prefix .. "v.txt"].etag
+            assert.are.equal(etag, h["if-match"])
+            local r, _, info = b:get(CONTAINER, prefix .. "v.txt",
+                                     { ifVersion = "0x8DE0" })
+            assert.is_nil(r)
+            assert.are.equal("Conflict", info.kind)
+            assert.are.equal(412, info.status)
+            assert.are.equal("ConditionNotMet", info.code)
+      end)
+
+      it("refuses the whole blob for a range before any byte", function()
+         assert(b:put(CONTAINER, prefix .. "w.txt", "0123456789", {}))
+         -- for bytes=0- the whole blob is what was asked for
+         service:inject(function()
+               return 200, { etag = '"0x1"', ["content-length"] = "10" },
+                  "0123456789"
+         end)
+         assert.are.equal("0123456789", b:get(CONTAINER, prefix .. "w.txt",
+                                              { range = { 0 } }))
+         -- for a part of it, not
+         service:inject(function()
+               return 200, { etag = '"0x1"', ["content-length"] = "10" },
+                  "0123456789"
+         end)
+         local part, _, pinfo = b:get(CONTAINER, prefix .. "w.txt",
+                                      { range = { 0, 4 } })
+         assert.is_nil(part)
+         assert.are.equal("BadResponse", pinfo.code)
+         service:inject(function()
+               return 200, { etag = '"0x1"', ["content-length"] = "10" },
+                  "0123456789"
+         end)
+         local sink, result = stream.collector()
+         local r, msg, info = b:get(CONTAINER, prefix .. "w.txt",
+                                    { sink = sink, range = { 3 } })
+         assert.is_nil(r)
+         assert.are.equal("azure: asked for bytes from 3, got status 200",
+                          msg)
+         assert.are.equal("BadResponse", info.code)
+         assert.is_false(info.retryable)
+         assert.are.equal("", result())
       end)
 
       it("sends the token request through the proxy as well", function()

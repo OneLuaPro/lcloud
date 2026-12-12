@@ -489,6 +489,32 @@ describe("gcs specifics", function()
                                 .. "-2", r.etag)
       end)
 
+      it("resumes a download with If-Match, without a generation",
+         function()
+            -- the XML API refuses x-goog-if-generation-match with an
+            -- HMAC key (probe of 2026-12-12); the ETag does the job
+            local data = "0123456789"
+            assert(b:put(BUCKET, "v.txt", data, {}))
+            local fs = require("lcloud").new()
+            fs.backends.gcs = b
+            fake:cut(4)
+            local before = #fake.requests
+            assert.are.equal(data, fs:read("gs://" .. BUCKET .. "/v.txt"))
+            assert.are.equal(before + 2, #fake.requests)
+            local h = fake.requests[before + 2].headers
+            assert.are.equal("bytes=4-", h["range"])
+            assert.are.equal('"' .. crypto.hex(crypto.md5(data)) .. '"',
+                             h["if-match"])
+            for name in pairs(h) do
+               assert.is_nil(name:find("generation", 1, true), name)
+            end
+            local r, _, info = b:get(BUCKET, "v.txt", { ifVersion = "x" })
+            assert.is_nil(r)
+            assert.are.equal("Conflict", info.kind)
+            assert.are.equal(412, info.status)
+            assert.are.equal("PreconditionFailed", info.code)
+      end)
+
       it("deletes a tree one object at a time, children first",
          function()
             for _, key in ipairs({ "t/", "t/a", "t/b/", "t/b/c", "t/b/c/d",

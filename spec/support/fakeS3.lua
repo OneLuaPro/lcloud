@@ -7,17 +7,18 @@
 -- payload hash and the session token, so a backend that signs wrongly
 -- fails here.
 --
--- It knows the requests the backend needs: PUT, GET (also ranges), HEAD
--- and DELETE of objects, ListObjectsV2, CopyObject, DeleteObjects, the
--- multipart upload (create, part, complete, abort, ListParts) and
--- ListMultipartUploads. Every answer carries a `Date`; `fake.skew`
--- moves the clock of the fake. It answers in the formats of AWS, with
--- `x-amz-request-id` and quoted ETags.
+-- It knows the requests the backend needs: PUT, GET (also ranges and
+-- `If-Match`), HEAD and DELETE of objects, ListObjectsV2, CopyObject,
+-- DeleteObjects, the multipart upload (create, part, complete, abort,
+-- ListParts) and ListMultipartUploads. Every answer carries a `Date`;
+-- `fake.skew` moves the clock of the fake. It answers in the formats of
+-- AWS, with `x-amz-request-id` and quoted ETags.
 --
 --     local fake = fakeS3.new{keyId = ..., secret = ..., region = ...,
 --                             buckets = {"bucket"}}
 --     fake.requests       -- every request, in order
 --     fake:inject(fn)     -- fn(req, r) answers the next request instead
+--     fake:cut(n, fn)     -- the next body breaks after n bytes
 --     fake:handle(req)    -- send a request (e.g. a presigned URL)
 --
 -- Owned by test-aws.
@@ -723,6 +724,13 @@ function Fake:route(r, req, body)
          return self:error(404, "NoSuchKey", "The specified key does not"
                               .. " exist.", method)
       end
+      local match = headerOf(headers, "if-match")
+      if match and match ~= "*" and match ~= '"' .. o.etag .. '"'
+         and match ~= o.etag then
+         return self:error(412, "PreconditionFailed", "At least one of"
+                              .. " the pre-conditions you specified did"
+                              .. " not hold", method)
+      end
       local range = headerOf(headers, "range")
       if range and method == "GET" then
          local a, b = range:match("^bytes=(%d+)%-(%d*)$")
@@ -835,6 +843,11 @@ function Fake:handle(req, opts)
       end
    end
    r.status = status
+   -- what core.http does once the headers of a success are complete
+   if status >= 200 and status < 300 and req.onHeaders then
+      local ok, hmsg, hinfo = req.onHeaders(status, headers)
+      if ok == nil and hmsg ~= nil then return nil, hmsg, hinfo end
+   end
    if status >= 200 and status < 300 and req.sink and method ~= "HEAD" then
       local done = 0
       for i = 1, #resp, self.chunk do

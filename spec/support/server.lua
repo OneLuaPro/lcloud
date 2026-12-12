@@ -10,6 +10,16 @@
 --   /flaky/ID/N      503 with Retry-After: 0 for the first N requests
 --                    of ID, then 200 with the request body
 --   /stall           promises 10 bytes, sends 3, then nothing
+--   /cut/ID?after=N  an object of 100000 bytes with an ETag; the first
+--                    `times` requests of ID (default 1) break after N
+--                    bytes of the body (the connection closes). It
+--                    answers `Range: bytes=A-[B]` with 206 and
+--                    `If-Match` with 412 when the ETag differs. More
+--                    parameters: `norange=1` ignores Range (200),
+--                    `noetag=1` sends no ETag, `change=1` gives a new
+--                    object (other bytes, other ETag) from the second
+--                    request of ID on
+--   /hits/ID         200; the body is the number of requests of ID
 --   /twice           200 with the header X-Multi twice
 --   /interim         100 Continue with a header, then 200
 --   /quit            200, then the server stops
@@ -29,6 +39,52 @@ local function respond(client, status, body, extra, isHead)
    local head = string.format("HTTP/1.1 %d X\r\nContent-Length: %d\r\n%s\r\n",
                               status, #body, extra or "")
    client:write(isHead and head or (head .. body))
+end
+
+-- the object of /cut, version 1 or 2
+local function cutObject(version)
+   local unit = version == 1 and "0123456789" or "abcdefghij"
+   return string.rep(unit, 10000), '"cut-v' .. version .. '"'
+end
+
+-- /cut/ID?...: see the routes above
+local function cut(client, head, target, isHead)
+   local id, qs = target:match("^/cut/([^/?]+)%??(.*)$")
+   local q = {}
+   for k, v in qs:gmatch("([^&=]+)=([^&]*)") do q[k] = v end
+   counters[id] = (counters[id] or 0) + 1
+   local n = counters[id]
+   local data, etag = cutObject((q.change and n > 1) and 2 or 1)
+   local lower = head:lower()
+   local match = lower:match("\r\nif%-match:%s*([^\r]*)")
+   if match and match ~= etag then
+      respond(client, 412, "<Error><Code>PreconditionFailed</Code></Error>",
+              nil, isHead)
+      return
+   end
+   local status, extra = 200, ""
+   local a, b = lower:match("\r\nrange:%s*bytes=(%d+)%-(%d*)")
+   if a and not q.norange then
+      a, b = tonumber(a), tonumber(b) or #data - 1
+      b = math.min(b, #data - 1)
+      extra = string.format("Content-Range: bytes %d-%d/%d\r\n", a, b,
+                            #data)
+      status, data = 206, data:sub(a + 1, b + 1)
+   end
+   if not q.noetag then extra = extra .. "ETag: " .. etag .. "\r\n" end
+   extra = extra .. "Accept-Ranges: bytes\r\n"
+   local after = tonumber(q.after)
+   if not after or n > (tonumber(q.times) or 1) or isHead then
+      respond(client, status, data, extra, isHead)
+      return
+   end
+   -- the head promises the whole body; the connection closes early
+   client:write(string.format("HTTP/1.1 %d X\r\nContent-Length: %d\r\n"
+                                 .. "%s\r\n", status, #data, extra)
+                   .. data:sub(1, after))
+   client:shutdown(function()
+         if not client:is_closing() then client:close() end
+   end)
 end
 
 local function handle(client, head, body)
@@ -68,6 +124,11 @@ local function handle(client, head, body)
          respond(client, 200, body, "X-Attempts: " .. counters[id]
                     .. "\r\n", isHead)
       end
+   elseif target:match("^/cut/") then
+      cut(client, head, target, isHead)
+   elseif target:match("^/hits/") then
+      respond(client, 200, tostring(counters[target:match("^/hits/(.*)$")]
+                                       or 0), nil, isHead)
    elseif target == "/twice" then
       respond(client, 200, "two", "X-Multi: a\r\nX-Multi: b\r\n", isHead)
    elseif target == "/interim" then

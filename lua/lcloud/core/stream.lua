@@ -228,7 +228,10 @@ end
 -- bytes of the sequence, to pass as `progress` to `core.http`;
 -- `tracker:at(done)` reports a fixed position, e.g. after a part, and
 -- returns `false` once the user aborted. `tracker.aborted` is `true`
--- after an abort.
+-- after an abort. `done` never goes back: after a download starts over,
+-- the calls wait until it passes the highest position reported so
+-- far. `tracker.total` may be set later, e.g. once a download knows
+-- the size of the object.
 -- @tparam ?function fn the user's `function(done, total)`; `false` from
 -- it aborts
 -- @int[opt] total bytes of the whole sequence; without it, the total
@@ -240,15 +243,19 @@ function M.progress(fn, total, interval)
    local t = { total = total, base = 0, aborted = false }
    local last = -math.huge
    local lastDone, lastAll = -1, -1
+   local maxDone = -1
 
    local function report(done, all, force)
       if not fn or t.aborted then return not t.aborted end
+      -- never backwards, e.g. after a download started over
+      if done < maxDone then return true end
       -- the last byte comes through once, not twice
       if done == lastDone and all == lastAll then return true end
       local now = util.now()
       if force or now - last >= interval then
          if done ~= lastDone or force then
             last, lastDone, lastAll = now, done, all
+            maxDone = done
             if fn(done, all) == false then
                t.aborted = true
                return false

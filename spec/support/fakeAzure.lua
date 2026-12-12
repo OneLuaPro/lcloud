@@ -34,6 +34,7 @@
 --                                containers = {"cont"}}
 --     fake.requests       -- every request, in order
 --     fake:inject(fn)     -- fn(req, r) answers the next request instead
+--     fake:cut(n, fn)     -- the next body breaks after n bytes
 --     fake:handle(req)    -- send a request (e.g. a presigned URL)
 --
 -- @module spec.support.fakeAzure
@@ -1017,6 +1018,11 @@ function Fake:handle(req, opts)
       status, headers, resp = self:route(r)
    end
    r.status = status
+   -- what core.http does once the headers of a success are complete
+   if status >= 200 and status < 300 and req.onHeaders then
+      local ok, hmsg, hinfo = req.onHeaders(status, headers)
+      if ok == nil and hmsg ~= nil then return nil, hmsg, hinfo end
+   end
    if method == "HEAD" then resp = "" end
    if status >= 200 and status < 300 and req.sink and method ~= "HEAD" then
       local done = 0

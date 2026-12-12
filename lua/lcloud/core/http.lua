@@ -173,6 +173,9 @@ local function checkRequest(req)
                              or type(req.source.size) ~= "number") then
       error("request source needs read() and size", 3)
    end
+   if req.onHeaders ~= nil and type(req.onHeaders) ~= "function" then
+      error("request onHeaders must be a function", 3)
+   end
 end
 
 -- the curl handle, reset for a new request
@@ -256,6 +259,21 @@ function Client:once(req)
    end
 
    local status, headers, chunks, sunk = nil, {}, {}, false
+   -- req.onHeaders sees the headers of a success once, before its
+   -- first byte; its failure stops the transfer with nothing sunk
+   local seen = false
+   local function headersDone()
+      if seen or not req.onHeaders then return true end
+      seen = true
+      local ok, msg, info = req.onHeaders(status, headers)
+      if ok == nil and msg ~= nil then
+         stop = { nil, msg, info or errors.info({
+                                provider = self.provider, kind = "Server",
+                                code = "BadResponse", retryable = false }) }
+         return false
+      end
+      return true
+   end
    e:setopt_headerfunction(function(line)
          local code = line:match("^HTTP/[%d%.]+%s+(%d+)")
          if code then
@@ -272,7 +290,9 @@ function Client:once(req)
    e:setopt_writefunction(function(chunk)
          -- only a success goes to the user's sink; an error document is
          -- collected for the backend
-         if req.sink and status and status >= 200 and status < 300 then
+         local success = status and status >= 200 and status < 300
+         if success and not headersDone() then return false end
+         if req.sink and success then
             sunk = true
             local ok, msg, info = req.sink(chunk)
             if ok == nil and msg ~= nil then
@@ -315,6 +335,10 @@ function Client:once(req)
       return nil, msg, info, sunk
    end
    status = e:getinfo_response_code()
+   -- a success without a body
+   if status >= 200 and status < 300 and not headersDone() then
+      return stop[1], stop[2], stop[3], sunk
+   end
    local respBody
    if not (req.sink and status >= 200 and status < 300) then
       respBody = table.concat(chunks)
@@ -364,6 +388,11 @@ end
 -- @func[opt] req.sink receives the body of a 2xx response; without
 -- it, the body is returned as a string
 -- @func[opt] req.progress `function(done, total)`; `false` aborts
+-- @func[opt] req.onHeaders `function(status, headers)`, called once
+-- for a 2xx response when its headers are complete, before the first
+-- byte of its body goes on (or after the transfer, when there is no
+-- body); `nil, msg, info` from it stops the transfer, and the request
+-- fails with that (no bytes reached `req.sink` then)
 -- @bool[opt] req.idempotent whether the request may be repeated
 -- @tab[opt] req.budget `{left = n}`, the repeats still allowed, shared
 -- with other requests; each repeat takes one; default a fresh budget

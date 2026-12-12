@@ -1075,6 +1075,170 @@ describe("lcloud", function()
       end)
    end)
 
+   describe("a download that breaks off", function()
+      local data = "0123456789"
+
+      -- an fs with `retries` and the memory backend under `b`
+      local function withRetries(n)
+         fs = lcloud.new({ retries = n })
+         assert.is_true(fs:auth("memory", { buckets = { "b" } }))
+         b = fs.backends.memory
+      end
+
+      local function gets()
+         local n = 0
+         for _, c in ipairs(b.calls) do
+            if c == "get" then n = n + 1 end
+         end
+         return n
+      end
+
+      before_each(function()
+         assert(fs:write("mem://b/x", data))
+         b.calls = {}
+      end)
+
+      it("resumes from the next byte", function()
+         b:cut(4)
+         b:cut(3)
+         local dst = tmpFile("old")
+         assert.is_true(fs:download("mem://b/x", dst))
+         assert.are.equal(data, readFile(dst))
+         assert.are.equal(3, gets())
+         assert.are.same({}, leftovers())
+         os.remove(dst)
+      end)
+
+      it("gets the budget back after enough progress", function()
+         -- each break comes after 8 MiB, the most bytes a break may
+         -- cost before the budget is whole again
+         withRetries(1)
+         local big = string.rep("x", 3 * 8 * 1024 * 1024 + 10)
+         assert(fs:write("mem://b/big", big))
+         for _ = 1, 3 do b:cut(8 * 1024 * 1024) end
+         local got = assert(fs:read("mem://b/big",
+                                    { maxBytes = #big }))
+         assert.is_true(got == big)
+      end)
+
+      it("gives up after retries resumes without progress", function()
+         withRetries(2)
+         assert(fs:write("mem://b/x", data))
+         for _ = 1, 3 do b:cut(1) end
+         local dst = tmpFile("old")
+         local r, msg, info = fs:download("mem://b/x", dst)
+         assert.is_nil(r)
+         assert.are.equal("transfer closed with outstanding read data"
+                             .. " remaining", msg)
+         assert.are.equal("Transport", info.kind)
+         assert.are.equal(2, info.resumes)
+         assert.are.equal("old", readFile(dst))
+         assert.are.same({}, leftovers())
+         os.remove(dst)
+      end)
+
+      it("does not resume with retries = 0", function()
+         withRetries(0)
+         assert(fs:write("mem://b/x", data))
+         b:cut(5)
+         local r, _, info = fs:read("mem://b/x")
+         assert.is_nil(r)
+         assert.are.equal("PARTIAL_FILE", info.code)
+         assert.is_nil(info.resumes)
+      end)
+
+      it("starts over once when the object changed", function()
+         b:cut(6, function() assert(b:put("b", "x", "abcdefghij", {})) end)
+         local calls = {}
+         local got = assert(fs:read("mem://b/x", {
+                                       progress = function(done, total)
+                                          calls[#calls + 1] = { done,
+                                                                total }
+                                       end }))
+         assert.are.equal("abcdefghij", got)
+         -- the break, the resume (412), the new start; done never
+         -- goes back, and the total stays the size
+         assert.are.equal(3, gets())
+         assert.are.same({ { 6, 10 }, { 10, 10 } }, calls)
+      end)
+
+      it("fails when the object changes once more", function()
+         -- enough budget for more: only the rule of one start over
+         -- ends it
+         withRetries(5)
+         assert(fs:write("mem://b/x", data))
+         b:cut(6, function() assert(b:put("b", "x", "abcdefghij", {})) end)
+         b:cut(2, function() assert(b:put("b", "x", "ABCDEFGHIJ", {})) end)
+         local dst = tmpFile("old")
+         local r, msg, info = fs:download("mem://b/x", dst)
+         assert.is_nil(r)
+         assert.truthy(msg:find("^object changed during download: "))
+         assert.are.equal("Conflict", info.kind)
+         assert.are.equal(412, info.status)
+         assert.are.equal(2, info.resumes)
+         assert.are.equal("old", readFile(dst))
+         assert.are.same({}, leftovers())
+         os.remove(dst)
+      end)
+
+      it("does not resume without a version", function()
+         fs = lcloud.new()
+         assert.is_true(fs:auth("memory", { buckets = { "b" },
+                                            noVersion = true }))
+         b = fs.backends.memory
+         assert(fs:write("mem://b/x", data))
+         b:cut(5)
+         local r, _, info = fs:read("mem://b/x")
+         assert.is_nil(r)
+         assert.are.equal("Transport", info.kind)
+         assert.are.equal(1, gets())
+      end)
+
+      it("is done when the break comes after the last byte", function()
+         b:cut(10)
+         assert.are.equal(data, fs:read("mem://b/x"))
+         assert.are.equal(1, gets())
+      end)
+
+      it("resumes a read of a range", function()
+         b:cut(2)
+         b:cut(1)
+         assert.are.equal("23456", fs:read("mem://b/x",
+                                           { offset = 2, length = 5 }))
+         assert.are.equal(3, gets())
+         -- maxBytes counts the bytes of all requests
+         b:cut(6)
+         local r, _, info = fs:read("mem://b/x", { maxBytes = 8 })
+         assert.is_nil(r)
+         assert.are.equal("TooLarge", info.code)
+      end)
+
+      it("resumes the download of a copy between providers", function()
+         assert.is_true(fs:auth("memory2", { provider = "memory2",
+                                             buckets = { "o" } }))
+         b:cut(3)
+         assert.is_true(fs:copy("mem://b/x", "mem2://o/x"))
+         assert.are.equal(data, fs:read("mem2://o/x"))
+         assert.are.equal(2, gets())
+      end)
+
+      it("passes an error of progress on while it resumes", function()
+         -- the wait lets the tracker call progress again at once
+         b:cut(4, function() util.sleep(0.15) end)
+         local dst = tmpFile("old")
+         assert.has_error(function()
+               fs:download("mem://b/x", dst, {
+                              progress = function(done)
+                                 if done > 4 then error("boom", 0) end
+                              end })
+         end, "boom")
+         assert.are.equal(2, gets())
+         assert.are.equal("old", readFile(dst))
+         assert.are.same({}, leftovers())
+         os.remove(dst)
+      end)
+   end)
+
    describe("options", function()
       it("refuses bad options", function()
          assert.has_error(function() lcloud.new("fast") end,

@@ -98,6 +98,28 @@ describe("core.util", function()
       assert.are.equal("Fri, 05 Dec 2025 12:00:00 GMT", util.httpDate(t2))
    end)
 
+   it("reads version, size and first byte of a GET response",
+      function()
+         assert.are.same({ version = "abc", size = 100, first = 0 },
+                         util.getMeta(200, { etag = '"abc"',
+                                             ["content-length"] = "100" }))
+         assert.are.same({ version = "0x8D", size = 100, first = 10 },
+                         util.getMeta(206, {
+                                         etag = '"0x8D"',
+                                         ["content-length"] = "90",
+                                         ["content-range"] =
+                                            "bytes 10-99/100" }))
+         -- a weak or missing ETag gives no version; an unknown total
+         -- no size
+         assert.are.same({ size = 5, first = 0 },
+                         util.getMeta(200, { etag = 'W/"abc"',
+                                             ["content-length"] = "5" }))
+         assert.are.same({ first = 10 },
+                         util.getMeta(206, { ["content-range"] =
+                                                "bytes 10-99/*" }))
+         assert.are.same({ first = 0 }, util.getMeta(200, {}))
+   end)
+
    it("parses HTTP and ISO dates", function()
       local t = util.timegm(2025, 12, 5, 12, 0, 0)
       assert.are.equal(t, util.parseHttpDate("Fri, 05 Dec 2025 12:00:00 GMT"))

@@ -204,6 +204,50 @@ return function(cfg)
          assert.are.same({ #data, #data }, last)
       end)
 
+      it("tells onMeta the version and resumes from it", function()
+         -- what a download needs to go on after a break
+         local data = string.rep("0123456789", 10)
+         assert(b:put(bucket, k("v.txt"), data, {}))
+         local metas = {}
+         local function onMeta(m)
+            metas[#metas + 1] = m
+            return true
+         end
+         local sink, result = stream.collector()
+         assert.is_true(b:get(bucket, k("v.txt"),
+                              { sink = sink, onMeta = onMeta }))
+         assert.are.equal(data, result())
+         local m = metas[1]
+         assert.is_table(m, "onMeta never called")
+         assertEtag(m.version)
+         assert.are.equal(100, m.size)
+         assert.are.equal(0, m.first)
+         sink, result = stream.collector()
+         assert.is_true(b:get(bucket, k("v.txt"), {
+                                 sink = sink, range = { 40 },
+                                 ifVersion = m.version, onMeta = onMeta }))
+         assert.are.equal(data:sub(41), result())
+         assert.are.same({ version = m.version, size = 100, first = 40 },
+                         metas[2])
+      end)
+
+      it("refuses a get of another version as Conflict (412)", function()
+         assert(b:put(bucket, k("w.txt"), "first", {}))
+         local version
+         assert(b:get(bucket, k("w.txt"), { onMeta = function(m)
+                                                version = m.version
+                                                return true
+         end }))
+         assert(b:put(bucket, k("w.txt"), "second", {}))
+         local sink, result = stream.collector()
+         local r, msg, info = b:get(bucket, k("w.txt"), {
+                                       sink = sink, range = { 2 },
+                                       ifVersion = version })
+         assertFailure(provider, "Conflict", r, msg, info)
+         assert.are.equal(412, info.status)
+         assert.are.equal("", result())
+      end)
+
       it("fails a range beyond the end as Invalid", function()
          assert(b:put(bucket, k("r.txt"), "hello", {}))
          assertFailure(provider, "Invalid",

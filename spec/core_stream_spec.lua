@@ -266,6 +266,21 @@ describe("core.stream", function()
          assert.are.same({ { 0, 0 } }, calls)
       end)
 
+      it("never goes back, e.g. after a start over", function()
+         local calls = {}
+         local t = stream.progress(function(done, total)
+               calls[#calls + 1] = { done, total }
+         end, nil, 0)
+         t.total = 10                   -- known from the first response
+         assert.is_true(t:part(0)(6, 10))
+         local again = t:part(0)        -- the download starts over
+         assert.is_true(again(3, 10))   -- not reported
+         assert.is_true(again(6, 10))   -- not reported either
+         assert.is_true(again(8, 10))
+         assert.is_true(t:at(10))
+         assert.are.same({ { 6, 10 }, { 8, 10 }, { 10, 10 } }, calls)
+      end)
+
       it("works without a function", function()
          local t = stream.progress(nil, 10)
          assert.is_true(t:part(0)(5, 10))

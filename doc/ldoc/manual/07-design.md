@@ -54,8 +54,12 @@ when no response came. Any HTTP status is returned as it is; mapping
 it to a failure is the job of the backend. The request body comes
 from a string or a *source*, the response body goes to a string or a
 *sink*; an error document never reaches the sink. The core repeats a
-request only when the backend marked it `idempotent` (see
-@{04-error-handling.md|Error handling} for the rules).
+request only when the backend marked it `idempotent` and no byte
+reached the sink yet (see @{04-error-handling.md|Error handling} for
+the rules). `req.onHeaders(status, headers)` sees the headers of a
+success before the first byte goes to the sink; its `nil, msg, info`
+stops the transfer. The core knows nothing of ranges or ETags: it is
+the API that resumes a broken download, with the help of `get`.
 
 A source is a table `{size, read(n), rewind()}`, a sink a function
 `sink(chunk)`; `stream` makes them from files and strings and can
@@ -84,7 +88,8 @@ The API chooses between `put` and the multipart methods from
 <tr><td><code>get(bucket, key, o)</code></td>
 <td>the content as a string, or <code>true</code> with
 <code>o.sink</code>; <code>o.range = {first, last}</code>,
-<code>o.progress</code></td></tr>
+<code>o.progress</code>, <code>o.ifVersion</code>,
+<code>o.onMeta</code> (below)</td></tr>
 <tr><td><code>put(bucket, key, src, o)</code></td>
 <td><code>{etag}</code>; <code>src</code> is a string or a source;
 <code>o.contentType</code>, <code>o.metadata</code>,
@@ -147,6 +152,20 @@ and raises an error for wrong arguments. In addition:
   masks every message.
 - `list` returns objects only; real folders show up in `prefixes` at
   most.
+- `get` calls `o.onMeta(meta)` before the first byte, also for an
+  empty body, with `meta = {version, size, first}`: `version` is the
+  strong ETag without quotes (none for a weak or missing one), `size`
+  the size of the whole object, `first` the first byte of the body.
+  Its `nil, msg, info` stops the transfer before any byte reaches the
+  sink. `o.ifVersion` asks for the object only if it is still that
+  version (S3, Cloud Storage and Azure: `If-Match` with the ETag);
+  otherwise `get` fails with kind `Conflict` and status 412, with the
+  provider's code (`PreconditionFailed`, `ConditionNotMet`). With
+  `o.range`, the backend checks that a 206 came from the first byte
+  asked for (a 200 is fine only for `{0}`, which asks for the whole
+  object); anything else fails with kind `Server`, code `BadResponse`,
+  not retryable. The API uses this to resume a
+  download that breaks off (see `getResumable` in `init.lua`).
 
 The in-memory backend `spec/support/memory.lua` follows this interface
 and is the reference for the shape of the results. A backend conforms

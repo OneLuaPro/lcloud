@@ -59,7 +59,8 @@ lcloud.backends = {
 --- Defaults of `lcloud.new`.
 -- @table defaults
 -- @field timeout seconds without progress before a transfer fails (60)
--- @field retries repeats of a failed idempotent request (3)
+-- @field retries repeats of a failed idempotent request, and resumes of
+-- a download that breaks off (3)
 -- @field chunkSize part size of multipart uploads in bytes (8 MiB);
 -- the backend's `limits.minPart` raises it where needed
 -- @field maxReadBytes the most bytes `fs:read` returns (100 MiB)
@@ -205,8 +206,9 @@ Fs.__index = Fs
 -- the system (see @{02-credentials.md|Credentials})
 -- @int[opt] opts.timeout seconds without progress before a transfer
 -- fails, at least 1; see `defaults`
--- @int[opt] opts.retries repeats of a failed idempotent request, at
--- least 0; see `defaults`
+-- @int[opt] opts.retries repeats of a failed idempotent request, and
+-- resumes of a download that breaks off (see `Fs:download`), at least
+-- 0; see `defaults`
 -- @int[opt] opts.chunkSize part size of multipart uploads in bytes;
 -- see `defaults`
 -- @int[opt] opts.maxReadBytes the most bytes `fs:read` returns; see
@@ -611,6 +613,99 @@ end
 -- -------------------------------------------------------------------
 -- reading and writing
 
+-- a download that got at least this many bytes before it broke has its
+-- whole budget of resumes again
+local RESUME_PROGRESS = 8 * 1024 * 1024
+
+-- GET an object, or `range` of it, into `sink`. When the body breaks
+-- off (a retryable failure after some bytes), the download resumes
+-- with a range from the next byte, on the condition that the object
+-- is still the version of the first response (its strong ETag). An
+-- object that changed (412) starts over once, after `reset()` emptied
+-- what `sink` got; `reset` returns `true` or `nil, msg, info`. There
+-- are `retries` resumes; a break after `RESUME_PROGRESS` bytes or more
+-- gives them all back. `tracker` sees all requests as one transfer,
+-- with the size from the first response as its total.
+-- Returns the number of bytes, or `nil, msg, info` (with
+-- `info.resumes` once it resumed).
+local function getResumable(fs, b, bucket, key, range, sink, reset,
+                            tracker)
+   local first, last = 0, nil
+   if range then first, last = range[1], range[2] end
+   local budget = fs.opts.retries
+   local left = budget
+   local received, version, total = 0, nil, nil
+   local resumes, restarted = 0, false
+   local brokeMsg, brokeInfo
+   local function failed(msg, info)
+      if resumes > 0 then info.resumes = resumes end
+      return nil, msg, info
+   end
+   while true do
+      local got = 0
+      local o = {
+         progress = tracker:part(received),
+         sink = function(chunk)
+            local ok, msg, info = sink(chunk)
+            if ok == nil and msg ~= nil then return nil, msg, info end
+            got = got + #chunk
+         end,
+      }
+      local resuming = received > 0
+      if resuming then
+         o.range, o.ifVersion = { first + received, last }, version
+      else
+         o.range = range
+         o.onMeta = function(meta)
+            version = meta.version
+            if meta.size then
+               -- the bytes this download gets in all
+               local stop = meta.size - 1
+               if last and last < stop then stop = last end
+               total = math.max(0, stop - first + 1)
+               tracker.total = total
+            end
+            return true
+         end
+      end
+      local ok, msg, info = b:get(bucket, key, o)
+      received = received + got
+      if ok then return received end
+      if type(info) ~= "table" then return nil, msg, info end
+      if resuming and info.kind == "Conflict" and info.status == 412 then
+         -- the object changed: once more from the start
+         if restarted or left == 0 then
+            return failed("object changed during download: " .. msg, info)
+         end
+         restarted, left = true, left - 1
+         local rok, rmsg, rinfo = reset()
+         if not rok then return failed(rmsg, rinfo) end
+         received, version, total, tracker.total = 0, nil, nil, nil
+      else
+         if info.retryable and total and received >= total then
+            -- the break came after the last byte
+            return received
+         end
+         if not (info.retryable and received > 0 and version) then
+            -- a service that ignores the range: the break stands
+            if resuming and info.code == "BadResponse" then
+               return failed(brokeMsg, brokeInfo)
+            end
+            return failed(msg, info)
+         end
+         if got >= RESUME_PROGRESS then left = budget end
+         if left == 0 then return failed(msg, info) end
+         left, resumes = left - 1, resumes + 1
+         brokeMsg, brokeInfo = msg, info
+         -- the same waits as the repeats of core.http
+         local client = b.http
+         if type(client) == "table" and client.delay then
+            client.sleep(client:delay(math.max(1, budget - left)))
+         end
+      end
+   end
+end
+
 --- Read an object, or a range of it, into a string.
 -- `length = 0` sends only a HEAD: it gives `""` for an object that
 -- exists and fails with kind `NotFound` for a missing one.
@@ -621,7 +716,8 @@ end
 -- end
 -- @int[opt] opts.maxBytes the most bytes accepted, default
 -- `maxReadBytes` of `lcloud.new` (100 MiB); more fails with kind
--- `Invalid` and code `TooLarge`
+-- `Invalid` and code `TooLarge`; a read that breaks off resumes as
+-- `download` does
 -- @func[opt] opts.progress `function(done, total)`; `false` aborts;
 -- a download without a size from the service calls it only at the end
 -- @treturn ?string the data
@@ -645,12 +741,20 @@ function Fs:read(uri, opts)
       end
       range = { first, length and (first + length - 1) or nil }
    end
-   local sink, result = stream.collector(maxBytes or self.maxReadBytes)
+   -- a fresh collector also when the download starts over
+   local limit = maxBytes or self.maxReadBytes
+   local collect, result
+   local function reset()
+      collect, result = stream.collector(limit)
+      return true
+   end
+   reset()
    local tracker = stream.progress(opts.progress)
-   local ok, msg, info = b:get(bucket, key, {
-                                  sink = sink, range = range,
-                                  progress = tracker:part(0) })
-   if not ok then return nil, msg, info end
+   local n, msg, info = getResumable(self, b, bucket, key, range,
+                                     function(chunk)
+                                        return collect(chunk)
+                                     end, reset, tracker)
+   if not n then return nil, msg, info end
    local data = result()
    tracker:at(#data)                  -- the last byte, with its total
    return data
@@ -856,29 +960,37 @@ local function replaceFile(part, target)
    return true
 end
 
--- GET an object into the file `path`, which is made or emptied; the
--- number of bytes, or nil, msg, info; an error raised on the way (e.g.
--- in the progress function of the caller) closes and removes the file,
--- then goes on unchanged
-local function getInto(b, bucket, key, path, progress)
+-- GET an object into the file `path`, which is made or emptied, and
+-- resume a broken download (see getResumable); the number of bytes,
+-- or nil, msg, info; an error raised on the way (e.g. in the progress
+-- function of the caller) closes and removes the file, then goes on
+-- unchanged
+local function getInto(fs, b, bucket, key, path, tracker)
    local fileSink, close, sinfo = stream.fileSink(path)
    if not fileSink then return nil, close, sinfo end
-   local received = 0
-   local function sink(chunk)
-      received = received + #chunk
-      return fileSink(chunk)
+   local function sink(chunk) return fileSink(chunk) end
+   -- empty the file for a start over
+   local function reset()
+      close()
+      local f, c, i = stream.fileSink(path)
+      if not f then
+         close = function() return true end
+         return nil, c, i
+      end
+      fileSink, close = f, c
+      return true
    end
-   local gok, ok, msg, info = pcall(b.get, b, bucket, key,
-                                    { sink = sink, progress = progress })
+   local gok, received, msg, info = pcall(getResumable, fs, b, bucket,
+                                          key, nil, sink, reset, tracker)
    local cok, cerr = close()
    if not gok then
       os.remove(path)
-      error(ok, 0)
+      error(received, 0)
    end
-   if ok and not cok then
-      ok, msg, info = stream.localFailure(cerr, "WriteError")
+   if received and not cok then
+      received, msg, info = stream.localFailure(cerr, "WriteError")
    end
-   if not ok then return nil, msg, info end
+   if not received then return nil, msg, info end
    return received
 end
 
@@ -895,9 +1007,13 @@ end
 -- target in several processes do not write into one file, and files
 -- of these names that exist already are left alone.
 --
--- A download is not repeated once its first byte has arrived: when
--- the connection breaks in the middle, it fails (with `retryable`
--- set), and the script can start it again.
+-- When the connection breaks in the middle of the data, the download
+-- goes on from the next byte if the object has not changed (same
+-- ETag); an object that changed starts over once. There are `retries`
+-- such resumes (see `lcloud.new`), all of them again after a break
+-- that came 8 MiB or more after the one before; `retries = 0` turns
+-- them off. A download that fails all the same reports the last
+-- failure, with `info.resumes` telling how often it resumed.
 -- @string uri the object; must not end in `/`
 -- @string localPath the file; ending in `/` or `\`, the object name is
 -- appended (its part after the last `/` or `\`)
@@ -922,8 +1038,8 @@ function Fs:download(uri, localPath, opts)
    -- write into one file
    local part = util.siblingName(localPath, ".lcloud-part")
    local tracker = stream.progress(opts.progress)
-   local received, msg, info = getInto(b, bucket, key, part,
-                                       tracker:part(0))
+   local received, msg, info = getInto(self, b, bucket, key, part,
+                                       tracker)
    if not received then
       os.remove(part)
       return nil, msg, info
@@ -942,7 +1058,8 @@ end
 -- file, which is removed in any case; outside Windows it is made
 -- readable only by its owner, in `TMPDIR`, `TEMP` or `TMP` (else in
 -- `/tmp`), on Windows it goes to `TEMP`, `TMP` or `TMPDIR`. The
--- progress function sees the download and then the upload. The copy
+-- progress function sees the download and then the upload; the
+-- download resumes after a break as with `download`. The copy
 -- keeps content type and metadata either way; Azure allows only
 -- letters, digits and `_` in metadata names, so a copy to Azure with
 -- other names fails with kind `Invalid`.
@@ -976,8 +1093,8 @@ function Fs:copy(src, dst, opts)
    end
    local function transfer()
       local tracker = stream.progress(opts.progress)
-      local received, gmsg, ginfo = getInto(sb, sbucket, skey, tmp,
-                                            tracker:part(0))
+      local received, gmsg, ginfo = getInto(self, sb, sbucket, skey, tmp,
+                                            tracker)
       if not received then return nil, gmsg, ginfo end
       tracker:at(received)
       local scheme = pathmod.parse(dst)

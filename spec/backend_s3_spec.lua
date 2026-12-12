@@ -1043,11 +1043,151 @@ describe("s3 specifics", function()
       end)
    end)
 
+   describe("a get that resumes", function()
+      local data = "0123456789"
+
+      before_each(function()
+         assert(b:put(BUCKET, "v.txt", data, {}))
+      end)
+
+      -- the version from onMeta of a plain get
+      local function versionOf(key)
+         local version
+         assert(b:get(BUCKET, key, { onMeta = function(m)
+                                        version = m.version
+                                        return true
+         end }))
+         return version
+      end
+
+      it("sends ifVersion as If-Match with quotes", function()
+         local version = versionOf("v.txt")
+         assert.are.equal(crypto.hex(crypto.md5(data)), version)
+         assert.are.equal("3456789", b:get(BUCKET, "v.txt", {
+                                              range = { 3 },
+                                              ifVersion = version }))
+         local h = fake:last("GET").headers
+         assert.are.equal('"' .. version .. '"', h["if-match"])
+         assert.are.equal("bytes=3-", h["range"])
+      end)
+
+      it("reports another version as Conflict with 412", function()
+         local info = failure("Conflict", b:get(BUCKET, "v.txt", {
+                                                   ifVersion = "abc" }))
+         assert.are.equal(412, info.status)
+         assert.are.equal("PreconditionFailed", info.code)
+      end)
+
+      it("refuses the whole object for a range before any byte",
+         function()
+            fake:inject(function()
+                  return 200, { etag = '"x"', ["content-length"] = "10" },
+                     data
+            end)
+            local sink, result = stream.collector()
+            local r, msg, info = b:get(BUCKET, "v.txt", { sink = sink,
+                                                          range = { 3 } })
+            assert.is_nil(r)
+            assert.are.equal("Server", info.kind)
+            assert.are.equal("BadResponse", info.code)
+            assert.is_false(info.retryable)
+            assert.are.equal("s3: asked for bytes from 3, got status 200",
+                             msg)
+            assert.are.equal("", result())
+      end)
+
+      it("takes the whole object for bytes=0-, not for a part",
+         function()
+            -- RFC 9110 lets a server ignore Range; for {0} the whole
+            -- object is just what was asked for
+            for _ = 1, 2 do
+               fake:inject(function()
+                     return 200, { etag = '"x"', ["content-length"] = "10" },
+                        data
+               end)
+            end
+            assert.are.equal(data, b:get(BUCKET, "v.txt",
+                                         { range = { 0 } }))
+            local r, _, info = b:get(BUCKET, "v.txt", { range = { 0, 4 } })
+            assert.is_nil(r)
+            assert.are.equal("BadResponse", info.code)
+      end)
+
+      it("refuses a range that starts elsewhere", function()
+         fake:inject(function()
+               return 206, { etag = '"x"', ["content-length"] = "10",
+                             ["content-range"] = "bytes 0-9/10" }, data
+         end)
+         local r, msg, info = b:get(BUCKET, "v.txt", { range = { 3 } })
+         assert.is_nil(r)
+         assert.are.equal("BadResponse", info.code)
+         assert.are.equal("s3: asked for bytes from 3, got bytes from 0",
+                          msg)
+      end)
+
+      it("gives no version for a weak ETag", function()
+         fake:inject(function()
+               return 200, { etag = 'W/"x"', ["content-length"] = "10" },
+                  data
+         end)
+         local meta
+         assert(b:get(BUCKET, "v.txt", { onMeta = function(m)
+                                            meta = m
+                                            return true
+         end }))
+         assert.are.same({ size = 10, first = 0 }, meta)
+      end)
+
+      it("waits before each resume, not before a start over",
+         function()
+            local fs = require("lcloud").new()
+            fs.backends.s3 = b
+            local sleeps = {}
+            b.http.sleep = function(s) sleeps[#sleeps + 1] = s end
+            -- two breaks: two waits, the second longer (0.25-0.5 s,
+            -- then 0.5-1 s)
+            fake:cut(3)
+            fake:cut(3)
+            assert.are.equal(data, fs:read("s3://" .. BUCKET .. "/v.txt"))
+            assert.are.equal(2, #sleeps)
+            assert.is_true(sleeps[1] >= 0.25 and sleeps[1] <= 0.5)
+            assert.is_true(sleeps[2] >= 0.5 and sleeps[2] <= 1)
+            -- a break, the object changes, the resume gets 412: one
+            -- wait before the resume, none before the start over
+            sleeps = {}
+            fake:cut(3, function()
+                  fake.buckets[BUCKET].objects["v.txt"].etag = "changed"
+            end)
+            assert.are.equal(data, fs:read("s3://" .. BUCKET .. "/v.txt"))
+            assert.are.equal(1, #sleeps)
+      end)
+
+      it("resumes a download of fs with Range and If-Match", function()
+         local lcloud = require("lcloud")
+         local fs = lcloud.new()
+         fs.backends.s3 = b
+         fake:cut(4)
+         local before = #fake.requests
+         assert.are.equal(data, fs:read("s3://" .. BUCKET .. "/v.txt"))
+         assert.are.equal(before + 2, #fake.requests)
+         local h = fake.requests[before + 2].headers
+         assert.are.equal("bytes=4-", h["range"])
+         assert.are.equal('"' .. crypto.hex(crypto.md5(data)) .. '"',
+                          h["if-match"])
+      end)
+   end)
+
    describe("misuse", function()
       it("refuses bad names, sources, ranges, handles and options",
          function()
             assert.has_error(function() b:head(nil, "k") end,
                              "s3: bucket must be a non-empty string")
+            assert.has_error(function()
+                  b:get(BUCKET, "k", { ifVersion = "" })
+            end, "s3: ifVersion must be a non-empty string")
+            assert.has_error(function()
+                  b:get(BUCKET, "k", { onMeta = true })
+            end, "s3: onMeta must be a function")
             assert.has_error(function() b:head(BUCKET, nil) end,
                              "s3: key must be a non-empty string")
             assert.has_error(function() b:put(BUCKET, "k", 42, {}) end,

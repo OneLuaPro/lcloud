@@ -88,6 +88,10 @@ function M.new(keys)
       if status == nil then return nil, headers, rbody end
       headers, rbody = headers or {}, rbody or ""
       if rec.method == "HEAD" then rbody = "" end
+      if req.onHeaders and status >= 200 and status < 300 then
+         local ok, msg, info = req.onHeaders(status, headers)
+         if ok == nil and msg ~= nil then return nil, msg, info end
+      end
       if req.sink and status >= 200 and status < 300 then
          if #rbody > 0 then
             local ok, msg, info = req.sink(rbody)

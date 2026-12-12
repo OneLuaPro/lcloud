@@ -11,12 +11,23 @@
 -- The fake needs `handle(req, opts)`, which answers like `Client:once`
 -- without its last value, and a list `clients`, which gets every
 -- client made, with the options in `client.opts`.
+--
+-- `fake:cut(n, fn)` breaks the body of the next response that reaches
+-- a sink: after `n` bytes, the attempt fails as when the connection
+-- closes (kind `Transport`, code `PARTIAL_FILE`, retryable), and
+-- `fn()`, if given, runs at that moment (e.g. to change the object).
 -- @module spec.support.fakeclient
 
+local errors = require("lcloud.core.errors")
 local realHttp = require("lcloud.core.http")
 
 return function(fake)
    local mod = { defaults = realHttp.defaults }
+
+   fake.cuts = {}
+   function fake.cut(_, n, fn)
+      fake.cuts[#fake.cuts + 1] = { left = n, fn = fn }
+   end
 
    function mod.new(opts)
       opts = opts or {}
@@ -31,10 +42,30 @@ return function(fake)
          local sunk = false
          local sent = req
          if req.sink then
-            sent = setmetatable({ sink = function(chunk)
-                                     sunk = true
-                                     return req.sink(chunk)
-                                  end }, { __index = req })
+            -- the cut of this response, false for none
+            local cut
+            local function sink(chunk)
+               if cut == nil then
+                  cut = table.remove(fake.cuts, 1) or false
+               end
+               local breaks = cut and #chunk >= cut.left
+               if breaks then chunk = chunk:sub(1, cut.left) end
+               if cut then cut.left = cut.left - #chunk end
+               if chunk ~= "" then
+                  sunk = true
+                  local ok, msg, info = req.sink(chunk)
+                  if ok == nil and msg ~= nil then return nil, msg, info end
+               end
+               if breaks then
+                  if cut.fn then cut.fn() end
+                  return errors.fail("transfer closed with outstanding"
+                                        .. " read data remaining",
+                                     { provider = self.provider,
+                                       kind = "Transport",
+                                       code = "PARTIAL_FILE" })
+               end
+            end
+            sent = setmetatable({ sink = sink }, { __index = req })
          end
          local status, headers, body = fake:handle(sent, self.opts)
          return status, headers, body, sunk
