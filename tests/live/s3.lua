@@ -15,17 +15,17 @@
 --   AWS_REGION (or AWS_DEFAULT_REGION)         the region of the bucket
 --   AWS_TEST_S3_URL     s3://<bucket>/<object>: the bucket takes the
 --                       test objects, the object is only read
---   AWS_TEST_S3_BUCKET  the bucket, when AWS_TEST_S3_URL is not set
---                       (one of the two is required)
+--   AWS_TEST_S3_BUCKET  the bucket; it wins over the bucket of
+--                       AWS_TEST_S3_URL (one of the two is required)
 --   AWS_ENDPOINT_URL_S3 (or AWS_ENDPOINT_URL)  an S3-compatible service
 --                       instead of AWS, as for fs:auth("s3")
 --   LCLOUD_TEST_PROXY   a proxy for the scenario proxy, e.g.
 --                       http://proxy.example:8080; a password in it is
 --                       masked
 --
--- With AWS_SESSION_TOKEN, the run checks temporary credentials; a line
--- [INFO] says whether it did. As of 2026-12, only the offline specs
--- have checked them.
+-- With AWS_SESSION_TOKEN, the run checks temporary credentials (STS);
+-- a line [INFO] says whether it did. Run it once with such credentials
+-- as well; such runs have passed live.
 --
 -- Scenarios and what they move:
 --   existing   reads the object of AWS_TEST_S3_URL: its attributes, the

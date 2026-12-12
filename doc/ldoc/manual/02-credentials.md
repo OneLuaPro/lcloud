@@ -12,9 +12,10 @@ assert(fs:auth("azure", {                   -- from a table
 }))
 ```
 
-`fs:auth(provider)` reads environment variables; they have the same
-names as for the DuckDB extensions in LuaSQL and the SDKs of the
-providers. `fs:auth(provider, cfg)` takes the credentials from the
+`fs:auth(provider)` reads environment variables. For AWS and Azure,
+they have the names of the SDKs of the providers, as the DuckDB
+extensions in LuaSQL use them; the names for Cloud Storage follow
+those for AWS. `fs:auth(provider, cfg)` takes the credentials from the
 table `cfg` instead. An unknown field or a field of the wrong type
 raises an error.
 
@@ -81,6 +82,11 @@ and `authority`, the Azure AD host (default
 `https://login.microsoftonline.com`). The token of a service
 principal is renewed shortly before it expires.
 
+A service principal needs the role "Storage Blob Data Contributor",
+assigned on the storage account (or above it); without it, every
+request fails with status 403 and kind `AccessDenied`. In the tests of
+lcloud, the role on a single container was not enough.
+
 The endpoint must start with `https://` or `http://`. Use `http://`
 only for an emulator: keys, SAS tokens and Azure AD tokens then cross
 the network in clear text. Blanks and line breaks around the account
@@ -111,9 +117,11 @@ emulator</td></tr>
 the `fs` object: `proxy` (a proxy URL; without it, curl reads
 `http_proxy`, `https_proxy` and `no_proxy`), `timeout` (seconds
 without progress, default 60), `retries` (repeats of a failed
-idempotent request, default 3), `chunkSize` and `maxReadBytes` (see
-@{03-common-tasks.md|Common tasks}) and `caInfo` (the CA bundle,
-below).
+idempotent request, and resumes of a download that breaks off,
+default 3; `0` turns both off, see
+@{04-error-handling.md|Error handling}), `chunkSize` and
+`maxReadBytes` (see @{03-common-tasks.md|Common tasks}) and `caInfo`
+(the CA bundle, below).
 
 ## CA bundle
 

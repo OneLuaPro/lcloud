@@ -29,14 +29,15 @@ come from the environment only, under the names that `fs:auth` reads
 <tr><td><code>AWS_TEST_S3_URL</code></td>
 <td><code>s3://bucket/object</code>: the bucket takes test objects, the
 object is only read; <code>AWS_TEST_S3_BUCKET</code> names the bucket
-instead</td></tr>
+instead and wins when both are set (one of the two is required for
+S3)</td></tr>
 <tr><td><code>AZURE_TEST_CONTAINER</code>,
 <code>AZURE_TEST_BLOB</code></td>
 <td>the container (required for Azure) and an existing blob in it,
 only read</td></tr>
 <tr><td><code>GCS_TEST_URL</code></td>
 <td><code>gs://bucket/object</code>, as
-<code>AWS_TEST_S3_URL</code></td></tr>
+<code>AWS_TEST_S3_URL</code> (required for GCS)</td></tr>
 <tr><td><code>LCLOUD_TEST_PROXY</code></td>
 <td>a proxy URL for the scenario <code>proxy</code> of the live
 scripts</td></tr>
@@ -61,6 +62,11 @@ and how much data they move: a default run moves about 14 MiB up and
 9 MiB down for S3 and GCS (one file of 9 MiB goes up and down in
 parts) and about 4 MiB each way for Azure. The scenario `large`
 (`--size-mb`, default 100 MiB) runs only when named.
+
+Two runs are worth doing once each: `s3.lua` with `AWS_SESSION_TOKEN`
+set checks temporary credentials (STS), and `azure.lua` against an
+account with and one without a hierarchical namespace, since the
+folder checks differ (its first lines say which kind it found).
 
 ```
 lua tests/live/s3.lua --scenario names

@@ -74,9 +74,10 @@ each module in `lua/lcloud/core/` and `lua/lcloud/backend/`.
 ## Backend interface
 
 A backend is a module with `new(cfg, opts)`. `cfg` comes unchanged
-from `fs:auth`; `opts` holds `proxy`, `timeout` and `retries` for
-`http.new`. `new` returns an object with the methods below and a table
-`limits` (`minPart`, `maxPart`, `maxParts`, `maxSinglePut`, in bytes).
+from `fs:auth`; `opts` holds `proxy`, `caInfo`, `timeout` and
+`retries` for `http.new`. `new` returns an object with the methods
+below and a table `limits` (`minPart`, `maxPart`, `maxParts`,
+`maxSinglePut`, in bytes).
 The API chooses between `put` and the multipart methods from
 `limits`; a backend never decides that itself.
 

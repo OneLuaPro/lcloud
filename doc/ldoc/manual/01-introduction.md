@@ -5,7 +5,8 @@ S3-compatible services), Azure Blob Storage and Google Cloud Storage:
 a script lists, reads, writes, uploads, downloads, copies and removes
 objects the same way at every provider, and makes presigned URLs.
 
-lcloud is pure Lua for Lua 5.5 on Lua-cURLv3 and lua-openssl.
+lcloud is pure Lua for Lua 5.4 and later, developed on Lua 5.5, on
+Lua-cURLv3 and lua-openssl.
 Optional are luv or LuaSocket, for a finer clock and short sleeps
 between retries, and lua-cjson, for the token response of an Azure
 service principal; OneLuaPro brings all of them. It is developed at
@@ -33,7 +34,8 @@ scheme selects the provider:
 A URI that ends in `/`, or names only the bucket, names a
 "directory": the prefix of the keys below it. Object stores have no
 real directories, so a directory exists as long as an object exists
-below it.
+below it. Azure accounts with a hierarchical namespace are the
+exception, see @{05-cloud-services.md|Cloud services}.
 
 ## Objects
 

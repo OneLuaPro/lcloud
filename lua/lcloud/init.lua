@@ -245,7 +245,7 @@ end
 --
 -- `cfg` goes unchanged to the backend; its fields are described in
 -- @{02-credentials.md|Credentials}. Without `cfg`, the backend reads
--- the environment variables of the luasql checks:
+-- these environment variables:
 --
 -- * `s3`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optionally
 --   `AWS_SESSION_TOKEN`, `AWS_REGION` (or `AWS_DEFAULT_REGION`) and
@@ -308,7 +308,8 @@ local function asUri(u)
    return u
 end
 
--- backend, bucket, key and provider of a URI
+-- internal, not part of the API: backend, bucket, key and provider of
+-- a URI
 function Fs:resolve(uri, level)
    level = (level or 2) + 1
    if not pathmod.isUri(uri) then
@@ -708,7 +709,8 @@ end
 
 --- Read an object, or a range of it, into a string.
 -- `length = 0` sends only a HEAD: it gives `""` for an object that
--- exists and fails with kind `NotFound` for a missing one.
+-- exists and fails with kind `NotFound` for a missing one. A read that
+-- breaks off resumes as `Fs:download` does.
 -- @string uri the object; must not end in `/`
 -- @tab[opt] opts
 -- @int[opt] opts.offset first byte, from 0
@@ -716,8 +718,7 @@ end
 -- end
 -- @int[opt] opts.maxBytes the most bytes accepted, default
 -- `maxReadBytes` of `lcloud.new` (100 MiB); more fails with kind
--- `Invalid` and code `TooLarge`; a read that breaks off resumes as
--- `download` does
+-- `Invalid` and code `TooLarge`
 -- @func[opt] opts.progress `function(done, total)`; `false` aborts;
 -- a download without a size from the service calls it only at the end
 -- @treturn ?string the data
@@ -844,9 +845,9 @@ local function putParts(state, b, bucket, key, size, makeSource, opts,
    return true
 end
 
--- putParts; an error raised on the way (e.g. in the progress function
--- of the caller) closes the source and aborts the multipart upload,
--- then goes on unchanged
+-- internal, not part of the API: putParts; an error raised on the way
+-- (e.g. in the progress function of the caller) closes the source and
+-- aborts the multipart upload, then goes on unchanged
 function Fs:putFrom(b, bucket, key, size, makeSource, opts, provider,
                     chunkSize)
    local state = {}
@@ -1009,11 +1010,12 @@ end
 --
 -- When the connection breaks in the middle of the data, the download
 -- goes on from the next byte if the object has not changed (same
--- ETag); an object that changed starts over once. There are `retries`
--- such resumes (see `lcloud.new`), all of them again after a break
--- that came 8 MiB or more after the one before; `retries = 0` turns
--- them off. A download that fails all the same reports the last
--- failure, with `info.resumes` telling how often it resumed.
+-- ETag); an object that changed starts over once, which takes one of
+-- the resumes. There are `retries` resumes (see `lcloud.new`), all of
+-- them again after a break that came 8 MiB or more after the one
+-- before; `retries = 0` turns them off. A download that fails all the
+-- same reports the last failure, with `info.resumes` telling how often
+-- it resumed (the start over not counted).
 -- @string uri the object; must not end in `/`
 -- @string localPath the file; ending in `/` or `\`, the object name is
 -- appended (its part after the last `/` or `\`)

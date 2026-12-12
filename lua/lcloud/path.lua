@@ -67,8 +67,8 @@ local function normalize(uri)
 end
 
 --- Make a path.
--- @tab fs the `fs` object the methods use; may be `nil` for pure path
--- operations
+-- @tparam ?tab fs the `fs` object the methods use; `nil` is enough
+-- for pure path operations
 -- @string uri a cloud URI; anything else raises an error
 -- @treturn CloudPath
 function M.new(fs, uri)
@@ -82,7 +82,7 @@ end
 -- without an `fs` object raises an error there.
 -- @type CloudPath
 
---- The URI.
+--- The URI. `tostring(path)` gives the same.
 -- @treturn string
 function CloudPath:uri() return self._uri end
 
@@ -139,8 +139,9 @@ function CloudPath:suffix()
    return name:match("^.+(%.[^.]*)$") or ""
 end
 
---- The parent, a directory path with a trailing slash; the bucket's
--- parent is the bucket.
+--- The parent, a directory path with a trailing slash. The parent of
+-- a key at the top level is the bucket, which has one form without a
+-- slash (`s3://b`); the bucket's parent is the bucket itself.
 -- @treturn CloudPath
 function CloudPath:parent()
    local scheme, bucket, key = M.parse(self._uri)

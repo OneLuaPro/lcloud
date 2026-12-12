@@ -45,8 +45,9 @@ local twin = fs:path(src) / "twin.txt"
 assert(original:copyTo(twin))
 print("server copy:", assert(twin:stat()).size == #data)
 
--- to another cloud service, the data goes through a temporary local file;
--- progress sees the download, then the upload
+-- to the target: at another cloud service, the data goes through a
+-- temporary local file and progress sees the download, then the upload;
+-- at the same cloud service, the server copies and progress is not called
 assert(original:copyTo(dst, {
    progress = function(done, total)
       io.write(("\rcopy %d of %d bytes"):format(done, total))

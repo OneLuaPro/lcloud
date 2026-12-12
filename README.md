@@ -3,7 +3,8 @@
 Cloud storage client for Lua: AWS S3, Azure Blob Storage and Google
 Cloud Storage behind one API.
 
-lcloud is pure Lua for Lua 5.5. It needs Lua-cURLv3 and lua-openssl.
+lcloud is pure Lua for Lua 5.4 and later, developed on Lua 5.5. It
+needs Lua-cURLv3 and lua-openssl.
 Optional are luv or LuaSocket, for a finer clock and short sleeps
 between retries, and lua-cjson, for the token response of an Azure
 service principal; OneLuaPro brings all of them. lcloud is released
@@ -69,6 +70,6 @@ busted
 luacheck lua spec tests doc/ldoc/examples
 ```
 
-`busted` runs offline against fakes of the cloud services. Emulators and
-real accounts are used only when environment variables ask for it; see
-the topic "Testing" of the manual.
+`busted` runs offline against fakes of the cloud services. Real
+accounts are used only when environment variables ask for it; see the
+topic "Testing" of the manual.

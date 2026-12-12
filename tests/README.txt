@@ -46,7 +46,8 @@ AWS S3
                           (AWS_DEFAULT_REGION when it is not set)
   AWS_TEST_S3_URL         s3://<bucket>/<object>: the bucket takes the
                           test objects, the object is only read
-  AWS_TEST_S3_BUCKET      the bucket, when AWS_TEST_S3_URL is not set
+  AWS_TEST_S3_BUCKET      the bucket; it wins over the bucket of
+                          AWS_TEST_S3_URL (one of the two is required)
   AWS_ENDPOINT_URL_S3     an S3-compatible service instead of AWS
                           (AWS_ENDPOINT_URL when it is not set)
 
@@ -55,14 +56,19 @@ Azure Blob Storage
                                     storage account
   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
   AZURE_STORAGE_ACCOUNT             a service principal with the role
-                                    "Storage Blob Data Contributor"
+                                    "Storage Blob Data Contributor",
+                                    assigned on the storage account
+                                    (on the container only, requests
+                                    fail with 403)
   AZURE_TEST_CONTAINER              the test container (required)
   AZURE_TEST_BLOB                   an existing blob in it, only read
+  The connection string or the service principal is required.
 
 Google Cloud Storage
   GCS_HMAC_ACCESS_ID      access id of an HMAC key (required)
   GCS_HMAC_SECRET         its secret (required)
   GCS_TEST_URL            gs://<bucket>/<object>, as AWS_TEST_S3_URL
+                          (required)
 
 Switches of the tests
   LCLOUD_TEST_LIVE        1: busted runs the contract against the
@@ -152,6 +158,12 @@ Each script runs all scenarios but large, or only those named with
 --keep leaves the objects of the run in place (open multipart uploads
 are still checked and aborted). The last lines count the checks:
 "n passed, n failed, n skipped".
+
+Two kinds of runs are worth doing once each. With AWS_SESSION_TOKEN
+set, s3.lua checks temporary credentials (STS); a line [INFO] says
+so. azure.lua says in its first lines whether the account has a
+hierarchical namespace; the folder checks differ between the two
+kinds, so run it against an account of each kind.
 
 The header of each script lists its scenarios, how much data they
 move and its exit codes (0 = all checks passed, 1 = a check failed

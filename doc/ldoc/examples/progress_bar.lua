@@ -13,7 +13,6 @@
 
 local lcloud = require("lcloud")
 
-
 local MIB = 1024 * 1024
 local WIDTH = 40
 

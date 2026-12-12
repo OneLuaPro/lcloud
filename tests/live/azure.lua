@@ -19,7 +19,8 @@
 --   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
 --   AZURE_STORAGE_ACCOUNT             the service principal (scenario sp,
 --                                     and existing); it needs the role
---                                     "Storage Blob Data Contributor"
+--                                     "Storage Blob Data Contributor",
+--                                     assigned on the storage account
 --   AZURE_TEST_CONTAINER              the container (required)
 --   AZURE_TEST_BLOB                   an existing blob in it, only read
 --                                     (scenario existing)
@@ -59,9 +60,10 @@
 --              throughput
 --
 -- Without --scenario, the run moves about 4 MiB up and 4 MiB down. The
--- first lines say whether the account has a hierarchical namespace;
--- as of 2026-12, live runs used such an account only, and the flat
--- kind is checked offline against spec/support/fakeAzure.lua.
+-- first lines say whether the account has a hierarchical namespace.
+-- The folder checks differ between the two kinds of account, so run
+-- the script once against each; both kinds have passed live, and
+-- spec/support/fakeAzure.lua checks both offline.
 -- All objects go below lcloud_live/<random>/ in the container and are
 -- deleted at the end, unless --keep is given; the last lines check that
 -- none is left and remove the folder lcloud_live itself when it is

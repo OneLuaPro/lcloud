@@ -11,7 +11,6 @@
 
 local lcloud = require("lcloud")
 
-
 local MIB = 1024 * 1024
 
 -- the directory to work in, from the command line

@@ -38,6 +38,11 @@ processes can download to the same target without writing into one
 file. Only a process that is killed, or a machine that goes down,
 leaves such a file behind; it can be deleted.
 
+When the connection breaks in the middle of a download, lcloud goes on
+from the next byte as long as the object has not changed, up to
+`retries` times (see `lcloud.new`); the details are in
+@{04-error-handling.md|Error handling}.
+
 ## Read and write
 
 `fs:read` and `fs:write` move Lua strings without a local file. They
@@ -54,9 +59,10 @@ local json = assert(fs:read("s3://bucket/status.json"))
 local head = assert(fs:read("s3://bucket/big.bin", { length = 512 }))
 ```
 
-`fs:read` refuses more than `maxBytes` (default 100 MiB) with a failure
-of kind `Invalid`, so a script does not load a huge object into memory
-by mistake. Use `fs:download` for those.
+`fs:read` refuses more than `maxBytes` (default `maxReadBytes` of
+`lcloud.new`, 100 MiB) with a failure of kind `Invalid`, so a script
+does not load a huge object into memory by mistake. Use `fs:download`
+for those.
 
 ## List and find
 
@@ -97,10 +103,13 @@ names match `lfs.attributes`.
 Object stores have no real directories, only keys with slashes in
 them. lcloud treats a URI that ends in `/`, or names only the bucket,
 as a directory: the prefix of the keys below it. A directory exists as
-long as an object exists below it.
+long as an object exists below it; on an Azure account with a
+hierarchical namespace, a real folder exists on its own (see
+@{05-cloud-services.md|Cloud services}).
 
 - `fs:read`, `fs:write`, `fs:download` and `fs:presign` need an
-  object and raise an error for a directory.
+  object and raise an error for a directory, and so does `fs:copy`
+  for its source.
 - `fs:upload` and `fs:copy` append the source name to a target
   directory.
 - `fs:rm` removes a directory only with `recursive = true`, then with
@@ -144,6 +153,11 @@ of bytes moved so far and `total` the size of the whole transfer, over
 all parts. lcloud calls it at most every 100 ms, plus once for the last
 byte. When it returns `false`, the transfer stops and the call returns
 `nil, "aborted", info` with `info.kind == "Aborted"`.
+
+`done` never goes back. A download that resumes after a break goes on
+counting from where it stopped. A download that starts over because
+the object changed sends no calls until it passes the highest `done`
+reported so far, so a progress bar stands still for that time.
 
 In `fs:read` and `fs:download`, the call for the last byte comes when
 all data has arrived, so `false` there aborts nothing. When a cloud

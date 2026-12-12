@@ -41,8 +41,9 @@ parts than allowed.
   (e.g. after one day) on the bucket removes them.
 - `fs:rm` with `recursive = true` deletes up to 1000 objects per
   request (`DeleteObjects`). The user needs the right
-  `s3:DeleteObject` for each of them; keys that could not be deleted
-  are named in the message, and `info.failed` lists them all.
+  `s3:DeleteObject` for each of them; when some could not be deleted,
+  the message gives their number and names the first of them, and
+  `info.failed` lists them all.
 
 ## Azure Blob Storage
 

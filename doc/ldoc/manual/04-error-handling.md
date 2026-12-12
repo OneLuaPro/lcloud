@@ -36,7 +36,8 @@ when the credentials lack the right `s3:ListBucket` on the bucket
 test this field</td></tr>
 <tr><td><code>code</code></td>
 <td>the provider's own code, unchanged, e.g. <code>NoSuchKey</code> or
-<code>BlobNotFound</code></td></tr>
+<code>BlobNotFound</code>; a few codes come from lcloud or curl (see
+below)</td></tr>
 <tr><td><code>status</code></td>
 <td>the HTTP status, if a response came</td></tr>
 <tr><td><code>retryable</code></td>
@@ -55,12 +56,17 @@ Retries below); missing when it did not resume</td></tr>
 <td>Windows only: the name under which <code>fs:download</code> left
 the existing target when it could neither replace it nor put it back;
 the message ends in <code>; the old file is kept as ...</code></td></tr>
+<tr><td><code>failed</code></td>
+<td>S3 only, after <code>fs:rm</code> with <code>recursive = true</code>:
+the objects that could not be deleted, a list of
+<code>{key, code, message}</code>; the message names the first of
+them</td></tr>
 </table>
 
 ## Kinds
 
 <table>
-<tr><th><code>kind</code></th><th>When</th><th>Retryable</th>
+<tr><th><code>kind</code></th><th>When</th><th>Retryable (default)</th>
 <th>S3 example</th><th>Azure example</th></tr>
 <tr><td><code>NotFound</code></td><td>object or bucket missing</td>
 <td>no</td><td><code>NoSuchKey</code></td>
@@ -103,13 +109,37 @@ is missing or bad (see @{02-credentials.md|Credentials})</td>
 <td>no</td><td></td><td></td></tr>
 </table>
 
-`Timeout`, `Transport` and `Certificate` come from curl; their code is
-curl's name of the error, such as `OPERATION_TIMEDOUT`,
-`PEER_FAILED_VERIFICATION` or `SSL_CACERT_BADFILE`.
+The column "Retryable" gives the default of each kind; a single
+failure can differ, and `info.retryable` is what counts. For example,
+a `Transport` failure with curl's `WRITE_ERROR` or `READ_ERROR`, or a
+`Server` failure with the code `BadResponse`, is not retryable.
+
+Without a response, `Timeout`, `Transport` and `Certificate` come
+from curl; their code is curl's name of the error, such as
+`OPERATION_TIMEDOUT`, `PEER_FAILED_VERIFICATION` or
+`SSL_CACERT_BADFILE`. `Timeout` also comes with a response: status
+408 or 504, or a code of the provider such as Azure's
+`OperationTimedOut`.
 
 Failures of local files have `provider = "local"` and the kind
 `NotFound`, `AccessDenied` or `Invalid`, with the code `ReadError`,
 `WriteError` or `TooLarge`.
+
+Besides the codes of the providers and of curl, lcloud sets a few
+codes of its own:
+
+- `NoCredentials` (kind `Auth`): `fs:auth` found no credentials in
+  the environment.
+- `TooLarge` (kind `Invalid`): an object larger than the provider
+  allows, or more data than `maxBytes` of `fs:read`.
+- `ReadError`, `WriteError` (local files): reading or writing a
+  local file failed.
+- `BadResponse` (kind `Server`): the answer of a service, or of the
+  Azure AD token request, does not have the expected form.
+- `UploadStillOpen` (kind `Conflict`): S3 or Cloud Storage still
+  knows a multipart upload after lcloud aborted it.
+- `CopyPending` (kind `Timeout`), `CopyFailed` and `CopyAborted`
+  (kind `Server`): an Azure copy on the server did not finish.
 
 ## Retries
 
@@ -138,10 +168,11 @@ from the start: the bytes so far already went on. Instead,
 providers go on from the next byte, with a range request on the
 condition that the object has not changed (its ETag, sent as
 `If-Match`). If it changed (status 412), the download starts over
-once and gets the new object; a second change fails with kind
-`Conflict`, status 412 and a message that begins with
-`object changed during download`. Without a strong ETag in the first
-response, there is no resume.
+once and gets the new object; the start over takes one of the
+resumes below. When none is left, or when the object changes a
+second time, the download fails with kind `Conflict`, status 412 and
+a message that begins with `object changed during download`. Without
+a strong ETag in the first response, there is no resume.
 
 There are `retries` resumes; a break that comes 8 MiB or more after
 the one before gives all of them back, so a large file goes through
