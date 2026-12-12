@@ -1,0 +1,144 @@
+# Offline checks of lcloud on Linux: busted against the fakes and the
+# local test server in spec/ (no cloud account), for Lua 5.4 and 5.5,
+# and luacheck, once, with 5.4.
+#
+# Lua and LuaRocks are built from their release tarballs, checked by
+# SHA-256, since Ubuntu has no Lua 5.5. The dependencies come from
+# lcloud-scm-1.rockspec; busted, luacheck, luv (for the local test
+# server) and lua-cjson come from LuaRocks as well. Windows with
+# OneLuaPro is not part of this workflow.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LUAROCKS_VERSION: 3.13.0
+  LUAROCKS_SHA256: >-
+    245bf6ec560c042cb8948e3d661189292587c5949104677f1eecddc54dbe7e37
+
+jobs:
+  test:
+    name: Lua ${{ matrix.lua }}
+    runs-on: ubuntu-24.04
+    # a build takes a few minutes; a hung test must not hold the runner
+    # for the default 6 hours
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lua: 5.4.9
+            sha256: >-
+              2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6
+          - lua: 5.5.1
+            sha256: >-
+              1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
+    env:
+      LUA_VERSION: ${{ matrix.lua }}
+      LUA_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The headers of libcurl and OpenSSL for lua-curl and lua-openssl.
+      # A single-byte locale lets the locale test in core_util_spec run
+      # instead of staying pending.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libcurl4-openssl-dev libssl-dev locales
+          sudo localedef -i de_DE -f ISO-8859-1 de_DE.ISO-8859-1
+
+      - name: Build Lua
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o lua.tar.gz \
+            "https://www.lua.org/ftp/lua-$LUA_VERSION.tar.gz"
+          echo "$LUA_SHA256  lua.tar.gz" | sha256sum -c -
+          tar xzf lua.tar.gz
+          make -C "lua-$LUA_VERSION" -j"$(nproc)" linux
+          make -C "lua-$LUA_VERSION" install INSTALL_TOP="$HOME/.lua"
+          echo "$HOME/.lua/bin" >> "$GITHUB_PATH"
+
+      - name: Build LuaRocks
+        run: |
+          cd "$RUNNER_TEMP"
+          base=https://luarocks.github.io/luarocks/releases
+          curl -fsSL -o luarocks.tar.gz \
+            "$base/luarocks-$LUAROCKS_VERSION.tar.gz"
+          echo "$LUAROCKS_SHA256  luarocks.tar.gz" | sha256sum -c -
+          tar xzf luarocks.tar.gz
+          cd "luarocks-$LUAROCKS_VERSION"
+          ./configure --prefix="$HOME/.lua" --with-lua="$HOME/.lua"
+          make
+          make install
+
+      # lua-curl 0.3.13 and openssl 0.11.1 limit Lua to 5.4 in their
+      # rockspecs, although both build and run with 5.5 (OneLuaPro ships
+      # them with 5.5). For 5.5 their source rocks are built with that
+      # limit dropped; the next step then finds them installed.
+      - name: Build lua-curl and lua-openssl for Lua 5.5
+        if: startsWith(matrix.lua, '5.5')
+        run: |
+          inc="/usr/include/$(gcc -dumpmachine)"
+          cd "$RUNNER_TEMP"
+          for rock in lua-curl-0.3.13-1 openssl-0.11.1-1; do
+            luarocks unpack "https://luarocks.org/$rock.src.rock"
+            spec="$PWD/$rock/$rock.rockspec"
+            sed -i -E 's/"lua >= 5\.1, <=? 5\.[45]"/"lua >= 5.1"/' "$spec"
+            grep -q '"lua >= 5.1"' "$spec"
+            (cd "$rock"/*/ && luarocks make "$spec" CURL_INCDIR="$inc")
+          done
+
+      # Ubuntu keeps the headers of libcurl in a directory of its own
+      # (multiarch), where the rockspec of lua-curl does not look. The
+      # tools have fixed versions, so that a new release cannot turn the
+      # run red without a change in lcloud.
+      - name: Install the dependencies
+        run: |
+          inc="/usr/include/$(gcc -dumpmachine)"
+          luarocks install --deps-only lcloud-scm-1.rockspec \
+            CURL_INCDIR="$inc"
+          luarocks install busted 2.3.0-1
+          luarocks install luv 1.53.0-1
+          luarocks install lua-cjson 2.1.0.10-1
+
+      - name: Show the versions
+        run: |
+          eval "$(luarocks path)"
+          lua -v
+          luarocks --version | head -n 1
+          lua -e 'print(require("cURL").version())'
+          lua -e 'print(require("openssl").version())'
+          luarocks list --porcelain
+
+      # luacheck 1.2.0 does not run on Lua 5.5 (it assigns to a loop
+      # variable, which 5.5 makes constant). The result does not depend
+      # on the Lua that runs luacheck (.luacheckrc sets std), so the
+      # 5.4 job lints once.
+      - name: luacheck
+        if: startsWith(matrix.lua, '5.4')
+        run: |
+          luarocks install luacheck 1.2.0-1
+          eval "$(luarocks path)"
+          luacheck .
+
+      # Offline only: the live tests stay pending as long as
+      # LCLOUD_TEST_LIVE is unset.
+      - name: busted
+        run: |
+          eval "$(luarocks path)"
+          busted -o utfTerminal
