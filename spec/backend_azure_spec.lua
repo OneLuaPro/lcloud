@@ -1772,6 +1772,39 @@ describe("azure backend against the fake Azure", function()
          assert.are.equal(1, service.tokenRequests)
       end)
 
+      it("sends the token request through the proxy as well", function()
+         local proxy = "http://proxy.example:3128"
+         local sp = withHttp(service.http, function()
+               return (require(MODULE).new(SP, { proxy = proxy }))
+         end)
+         assert(sp:put(CONTAINER, prefix .. "p.txt", "via proxy", {}))
+         assert.are.equal("via proxy", sp:get(CONTAINER, prefix .. "p.txt"))
+         assert.is_true(sp:delete(CONTAINER, prefix .. "p.txt"))
+         -- a request without the client of the backend has no proxy
+         local tokens, blobs = 0, 0
+         for _, r in ipairs(service.requests) do
+            assert.are.equal(proxy, r.opts.proxy, r.url)
+            if r.isToken then tokens = tokens + 1 else blobs = blobs + 1 end
+         end
+         assert.are.equal(1, tokens)
+         assert.are.equal(3, blobs)
+      end)
+
+      it("hands the proxy of lcloud.new to the principal", function()
+         local proxy = "http://proxy.example:3128"
+         local uri = "az://" .. CONTAINER .. "/" .. prefix .. "fs.txt"
+         withHttp(service.http, function()
+               local fs = require("lcloud").new({ proxy = proxy })
+               assert(fs:auth("azure", util.copy(SP)))
+               assert(fs:write(uri, "by principal"))
+               assert.are.equal("by principal", fs:read(uri))
+         end)
+         assert.are.equal(1, service.tokenRequests)
+         for _, r in ipairs(service.requests) do
+            assert.are.equal(proxy, r.opts.proxy, r.url)
+         end
+      end)
+
       it("keeps type and metadata of a multipart upload", function()
          local key = prefix .. "mp.bin"
          local h = assert(b:mpCreate(CONTAINER, key, {

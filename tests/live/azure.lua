@@ -24,6 +24,9 @@
 --   AZURE_TEST_BLOB                   an existing blob in it, only read
 --                                     (scenario existing)
 --   CURL_CA_INFO, CURL_CA_BUNDLE      the CA bundle, if curl needs one
+--   LCLOUD_TEST_PROXY                 a proxy for the scenario proxy,
+--                                     e.g. http://proxy.example:8080;
+--                                     a password in it is masked
 -- The connection string or the service principal is required. With a
 -- SAS in the connection string, the steps that need the account key
 -- (presign, sas, a wrong key) say [SKIP].
@@ -35,7 +38,8 @@
 --              get, list, copy, delete, with the key and with the
 --              service principal
 --   errors     wrong key, wrong client secret, a proxy that is not
---              there, an empty CA bundle (no data)
+--              there (also for the token request of the service
+--              principal), an empty CA bundle (no data)
 --   presign    DELETE through a presigned GET URL refused; the odd name
 --              read through a presigned URL; an expired URL (waits 3 s)
 --   sas        a container SAS made from the key: put, get, list, copy,
@@ -47,6 +51,9 @@
 --   api        lcloud.new, fs:auth("azure") from the environment,
 --              fs:write, read, stat, ls, upload in parts, download,
 --              copy, rm, an empty file, folders
+--   proxy      put, get and delete through LCLOUD_TEST_PROXY, with the
+--              key and with the service principal, whose token request
+--              goes through the proxy as well
 --   large      only when named: upload and download a file of
 --              --size-mb MiB (default 100) through the API, with
 --              throughput
@@ -121,6 +128,8 @@ local live = support.new({
 })
 live:secret(accountKey)
 live:secret(csFields.SharedAccessSignature)
+local proxy = var("LCLOUD_TEST_PROXY")
+live:secret(support.proxyPassword(proxy))
 local prefix = live.prefix
 
 local keyBackend, spBackend
@@ -333,6 +342,17 @@ live:scenario("errors", "wrong key or secret, no proxy, no CA", function()
                                 timeout = 5 })
    checkFailure("a proxy that is not there", "Transport", true,
                 noProxy:head(container, k("x")))
+   if hasSp and connStr then
+      -- the token request of the principal takes the proxy as well
+      local spNoProxy = azure.new(spCfg, { proxy = "http://127.0.0.1:9",
+                                           retries = 0, timeout = 5 })
+      local r, msg, inf = spNoProxy:head(container, k("x"))
+      checkFailure("sp: a proxy that is not there", "Transport", true,
+                   r, msg, inf)
+      check("sp: it stops the token request",
+            tostring(msg):find("token request", 1, true) ~= nil,
+            tostring(msg))
+   end
    local ca = live:tmpFile()
    live:writeFile(ca, "")
    local untrusting = anyBackend({ caInfo = ca, retries = 0,
@@ -536,6 +556,39 @@ live:scenario("api", "the public API of lcloud on Azure", function()
       check("api: no empty folder " .. dir .. " is left",
             hst == nil and hinf and hinf.kind == "NotFound",
             hst and "still there" or why(hmsg, hinf))
+   end
+end)
+
+live:scenario("proxy", "put, get, delete through LCLOUD_TEST_PROXY",
+              function()
+   if not proxy then
+      live:skip("LCLOUD_TEST_PROXY not set")
+      return
+   end
+   -- the principal fetches its token from login.microsoftonline.com
+   -- through the same proxy
+   local ways = {}
+   if connStr then
+      ways[#ways + 1] = { "key", { connectionString = connStr } }
+   else
+      live:skip("proxy with the key: needs AZURE_STORAGE_CONNECTION_STRING")
+   end
+   if hasSp then
+      ways[#ways + 1] = { "sp", util.copy(spCfg) }
+   else
+      live:skip("proxy with the service principal: needs AZURE_TENANT_ID,"
+                   .. " AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and"
+                   .. " AZURE_STORAGE_ACCOUNT")
+   end
+   for _, w in ipairs(ways) do
+      local tag, name = "proxy, " .. w[1], k("proxy/" .. w[1] .. ".txt")
+      local pb = azure.new(w[2], { proxy = proxy })
+      local r, msg, inf = pb:put(container, name, "via proxy", {})
+      check(tag .. ": put", r, why(msg, inf))
+      r, msg, inf = pb:get(container, name)
+      check(tag .. ": get", r == "via proxy", r or why(msg, inf))
+      r, msg, inf = pb:delete(container, name)
+      check(tag .. ": delete", r == true, why(msg, inf))
    end
 end)
 

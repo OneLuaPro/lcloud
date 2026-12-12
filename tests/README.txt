@@ -68,8 +68,8 @@ Switches of the tests
   LCLOUD_TEST_LIVE        1: busted runs the contract against the
                           accounts above
   LCLOUD_TEST_PROXY       a proxy URL for the scenario proxy of
-                          tests/live/s3.lua and gcs.lua; a password
-                          in it is masked
+                          tests/live/s3.lua, gcs.lua and azure.lua;
+                          a password in it is masked
   LCLOUD_TEST_LUA         the Lua interpreter of the local test
                           server (default: the one of busted, or
                           lua.exe next to busted.exe)
