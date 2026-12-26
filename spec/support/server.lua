@@ -1,6 +1,6 @@
 -- A tiny HTTP server on luv for the tests of core.http. It binds to a
--- free port on 127.0.0.1, prints the port on stdout and serves until
--- it gets /quit.
+-- free port on 127.0.0.1, prints the port on stdout as soon as it
+-- accepts connections and serves until it gets /quit.
 --
 -- Routes:
 --   /echo            200; body: method, request head, blank line, body
@@ -28,9 +28,6 @@ local uv = require("luv")
 
 local server = uv.new_tcp()
 assert(server:bind("127.0.0.1", 0))
-local port = server:getsockname().port
-io.stdout:write(port, "\n")
-io.stdout:flush()
 
 local counters = {}
 local stalled = {}
@@ -150,7 +147,7 @@ local function handle(client, head, body)
    end
 end
 
-server:listen(64, function()
+assert(server:listen(64, function()
    local client = uv.new_tcp()
    server:accept(client)
    local buf = ""
@@ -172,6 +169,10 @@ server:listen(64, function()
          handle(client, head, body)
       end
    end)
-end)
+end))
+
+-- the parent process sends its first request when it has read the port
+io.stdout:write(server:getsockname().port, "\n")
+io.stdout:flush()
 
 uv.run()

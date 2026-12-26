@@ -239,7 +239,9 @@ describe("core.http", function()
 
    before_each(function()
       sleeps = {}
-      client = http.new({ provider = "test", timeout = 2,
+      -- on a busy computer the server may need seconds to answer; a
+      -- test that waits for a timeout makes a client of its own
+      client = http.new({ provider = "test", timeout = 10,
                           sleep = function(s) sleeps[#sleeps + 1] = s end })
    end)
 
@@ -267,7 +269,7 @@ describe("core.http", function()
    it("gets a body as a string with lower-case header names", function()
       local status, headers, body = client:request({ url = base
                                                         .. "/bytes/25" })
-      assert.are.equal(200, status)
+      assert.are.equal(200, status, headers)
       assert.are.equal("0123456789012345678901234", body)
       assert.are.equal("25", headers["content-length"])
    end)
